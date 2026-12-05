@@ -29,12 +29,34 @@ Cliente de escritorio local basado en PyQt6 con integración de:
 from __future__ import annotations
 
 
+import collections
 import contextlib
+import shutil
+import subprocess
 import ctypes
 import html
 import json
 import logging
 import os
+
+# El modo LOCAL (Ollama) esta oculto en la interfaz por ahora (21 nov 2026): el trabajo se centra en la API de nube.
+# El codigo sigue ahi; para volver a mostrarlo: variable de entorno SOVNODE_SHOW_LOCAL=1.
+SHOW_LOCAL = os.environ.get("SOVNODE_SHOW_LOCAL", "0").strip() == "1"
+
+# 5-dic: en Windows, todo subproceso de consola (powershell de las voces, tasklist, node --check, la revision de un juego, run_cmd...)
+# abria una ventana negra por un instante cuando SovNode corre SIN consola (la app empaquetada: console=False en SovNode.spec).
+# Por defecto ahora se lanzan sin ventana. Lo que pide su propia consola a proposito (CREATE_NEW_CONSOLE o DETACHED_PROCESS, p. ej.
+# "abrir en una consola nueva" del lanzador de juegos) no se toca, y las ventanas graficas (un juego pygame) se siguen viendo.
+if os.name == "nt" and not getattr(subprocess.Popen, "_sovnode_sin_ventana", False):
+    class _PopenSinVentana(subprocess.Popen):
+        _sovnode_sin_ventana = True
+
+        def __init__(self, *args, **kwargs):
+            fl = kwargs.get("creationflags", 0) or 0
+            if len(args) < 13 and not fl & (0x00000010 | 0x00000008):   # 13 = creationflags pasado por posicion (nadie lo hace)
+                kwargs["creationflags"] = fl | 0x08000000                 # CREATE_NO_WINDOW
+            super().__init__(*args, **kwargs)
+    subprocess.Popen = _PopenSinVentana
 os.environ["HF_HUB_DISABLE_SYMLINKS_WARNING"] = "1"
 import re
 import sys
@@ -121,6 +143,7 @@ from PyQt6.QtCore import (
     QByteArray,
     QEvent,
     QIODevice,
+    QObject,
     Qt,
     QSettings,
     QSize,
@@ -131,6 +154,16 @@ from PyQt6.QtCore import (
     pyqtSignal,
 )
 from PyQt6 import sip
+try:  # el motor web debe importarse ANTES de crear QApplication (vista previa de paginas dentro de SovNode)
+    from PyQt6 import QtWebEngineWidgets as _QtWebEngineWidgets  # noqa: F401
+except Exception:
+    _QtWebEngineWidgets = None
+from PyQt6.QtCore import QVariantAnimation, QAbstractAnimation
+from PyQt6.QtGui import QSyntaxHighlighter, QTextCharFormat, QTextTableFormat, QTextFrameFormat
+from PyQt6.QtCore import QPointF, QRectF, QPropertyAnimation, QEasingCurve, QPoint, QParallelAnimationGroup
+from PyQt6.QtGui import QBrush, QRadialGradient, QConicalGradient, QFontMetrics
+from PyQt6.QtGui import QCursor   # 5-dic
+from PyQt6.QtWidgets import QToolTip   # 5-dic
 from PyQt6.QtGui import (
     QAction,
     QColor,
@@ -170,6 +203,7 @@ from PyQt6.QtWidgets import (
     QSizePolicy,
     QSystemTrayIcon,
     QTabBar,
+    QStackedWidget,
     QTextBrowser,
     QTextEdit,
     QVBoxLayout,
@@ -178,16 +212,57 @@ from PyQt6.QtWidgets import (
 
 from logger import format_terminal_log
 import icons
+import title_bar as TBAR
+import image_viewer as IMGV
+try:  # 1-dic: paso a paso en vivo del carril de proyecto (solo escucha los logs)
+    import pasos_proyecto as PASOS
+except Exception:
+    PASOS = None
+try:  # 2-dic: panel "Progreso" (pasos en vivo, salidas, usado en la sesion) + avisos de la sesion
+    import progreso_panel as PROG
+except Exception:
+    PROG = None
+try:
+    import sesion_eventos as SEV
+except Exception:
+    SEV = None
+try:  # 4-dic: seccion "Arte" (galeria de lo creado)
+    import arte_galeria as ARTE_G
+    import arte_panel as ARTE_P
+except Exception:
+    ARTE_G = None
+    ARTE_P = None
+try:  # 4-dic: langfix (todo en ingles si la interfaz esta en ingles)
+    import langfix as LF
+except Exception:
+    LF = None
+try:  # 4-dic: pantalla "Plugins"
+    import plugins_panel as PLG_P
+except Exception:
+    PLG_P = None
 import math_render
+import cloud_models
+try:
+    from titulos import titulo_chat as _titulo_chat
+except Exception:
+    _titulo_chat = None
+try:
+    import aclaraciones as ACL
+    import lanzador_juego as LJ
+except Exception:  # preguntas/prueba de juego son opcionales
+    ACL = None
+    LJ = None
 from ollama_manager import OllamaProcessManager
 from orchestrator import (
     Orchestrator,
 )
 from embeddings import prewarm_local_embedding_model
 from ui import AutoResizingTextBrowser, ChatDropArea
+import ui as _UIZ
+from ui import _ctrl_wheel_zoom
 from wal import WriteAheadLog
 from async_executor import AsyncExecutor
-from sys_optimizer import get_system_telemetry
+from sys_optimizer import get_system_telemetry, get_system_telemetry_nonblocking
 from workspace_watcher import WorkspaceScanner
 
 logger = logging.getLogger("SovNode.UI")
@@ -1211,11 +1286,22 @@ def get_resource_path(relative_path: str) -> str:
 
 
 _APP_FONT_FILES = (
+    # Inter primero (2026-11-19, pedido del usuario: parecerse a la tipografia de Claude; Space Grotesk no le gustaba).
+    # SOVNODE_UI_FONT=spacegrotesk vuelve a la anterior.
     "Inter-Regular.otf",
     "Inter-Medium.otf",
     "Inter-SemiBold.otf",
     "Inter-Bold.otf",
+    "SpaceGrotesk-Regular.otf",
+    "SpaceGrotesk-Medium.otf",
+    "SpaceGrotesk-Bold.otf",
+    # Serif de los mensajes de SovNode (Source Serif 4, licencia OFL): como el texto de las respuestas de Claude.
+    "SourceSerif4-Regular.ttf",
+    "SourceSerif4-Italic.ttf",
+    "SourceSerif4-Bold.ttf",
 )
+if os.environ.get("SOVNODE_UI_FONT", "").strip().lower() == "spacegrotesk":
+    _APP_FONT_FILES = tuple(sorted(_APP_FONT_FILES, key=lambda f: 0 if f.startswith("SpaceGrotesk") else 1))
 
 
 def load_app_fonts() -> str:
@@ -1253,6 +1339,12 @@ APP_TITLE = "SovNode — Sovereign AI Node"
 DEV_MODE = True
 SUPPORTED_DROP_EXTENSIONS = {".py", ".txt", ".md", ".json", ".csv"}
 SUPPORTED_IMAGE_DROP_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
+# 5-dic: archivos de texto/codigo que se pueden ADJUNTAR (el contenido va al modelo); los de SUPPORTED_DROP_EXTENSIONS ademas se indexan
+TEXT_ATTACH_EXTENSIONS = SUPPORTED_DROP_EXTENSIONS | {
+    ".html", ".htm", ".css", ".js", ".mjs", ".ts", ".jsx", ".tsx", ".vue", ".svelte", ".java", ".kt", ".c", ".h", ".cpp",
+    ".hpp", ".cs", ".go", ".rs", ".rb", ".php", ".swift", ".lua", ".gd", ".gml", ".sh", ".bat", ".ps1", ".sql", ".xml",
+    ".yaml", ".yml", ".toml", ".ini", ".cfg", ".env.example", ".log", ".rst", ".tex", ".svg", ".r", ".dart", ".scss"}
+TEXT_ATTACH_MAX_BYTES = 1_500_000
 ATTACHED_IMAGE_MAX_DIMENSION = 1568
 DONATION_LINKS = {
     "kofi": "https://ko-fi.com/dr0124",
@@ -1582,7 +1674,7 @@ I18N = {
         "tts_toggle_tooltip_on": "Leer respuestas en voz alta (TTS local) — encendido",
         "attach_tooltip": "Adjuntar una imagen",
         "attach_dialog_title": "Elegir una imagen",
-        "attach_dialog_filter": "Imágenes (*.png *.jpg *.jpeg *.webp *.bmp)",
+        "attach_dialog_filter": "Imágenes y archivos de texto (*.png *.jpg *.jpeg *.webp *.bmp *.gif *.py *.txt *.md *.json *.csv *.html *.htm *.css *.js *.ts *.java *.c *.cpp *.cs *.go *.rs *.lua *.gml *.xml *.yaml *.yml *.sql);;Todos (*.*)",
         "attach_load_failed": "No se pudo cargar la imagen elegida.",
         "attach_file_load_failed": "No se pudo leer el archivo '{}'.",
         "attach_pasted_image_name": "Imagen pegada",
@@ -1903,7 +1995,7 @@ I18N = {
         "tts_toggle_tooltip_on": "Read replies out loud (local TTS) — on",
         "attach_tooltip": "Attach an image",
         "attach_dialog_title": "Choose an image",
-        "attach_dialog_filter": "Images (*.png *.jpg *.jpeg *.webp *.bmp)",
+        "attach_dialog_filter": "Images and text files (*.png *.jpg *.jpeg *.webp *.bmp *.gif *.py *.txt *.md *.json *.csv *.html *.htm *.css *.js *.ts *.java *.c *.cpp *.cs *.go *.rs *.lua *.gml *.xml *.yaml *.yml *.sql);;All (*.*)",
         "attach_load_failed": "Couldn't load the chosen image.",
         "attach_file_load_failed": "Couldn't read the file '{}'.",
         "attach_pasted_image_name": "Pasted image",
@@ -1950,6 +2042,26 @@ I18N = {
 
 
 THEMES = {
+    "Minimal Dark": {
+        "minimal": "1",
+        "bg": "#171717",
+        "sidebar": "#1B1B1B",
+        "card": "#1F1F1F",
+        "input": "#212121",
+        "assistant": "#171717",
+        "user": "#262626",
+        "accent": "#2EC5E0",
+        "accent_soft": "#1B2B2E",
+        "text": "#E8E8E8",
+        "secondary": "#8E8E8E",
+        "border": "#2A2A2A",
+        "success": "#4CC38A",
+        "warning": "#E5B850",
+        "danger": "#E5605F",
+        "code": "#1B1B1B",
+        "coder_model": "#E5B850",
+        "general_model": "#2EC5E0",
+    },
     "Cyberpunk Dark": {
         "bg": "#0E1117",
         "sidebar": "#14171F",
@@ -2028,6 +2140,99 @@ def _rgba(hex_color: str, alpha: float) -> str:
     return f"rgba({r}, {g}, {b}, {alpha})"
 
 
+def _minimal_qss(t: dict, ff: str) -> str:
+    """Capa de estilo minimalista: se anexa AL FINAL del QSS base, asi que gana en empate de
+    especificidad. Quita bordes y cajas, deja el chat limpio y un unico acento."""
+    return f"""
+        QMainWindow, QWidget#centralWidget {{ background: {t['bg']}; }}
+        QWidget#chatWidget, QScrollArea#chatScrollArea {{ background: {t['bg']}; border: none; }}
+        QFrame#headerBar {{ background: transparent; border: none; }}
+        QFrame#chatTabBarContainer {{ background: transparent; border: none; }}
+        QFrame#chatSidebar {{ background: {t['sidebar']}; border: none; border-right: 1px solid {t['border']}; }}
+        QPushButton#chatSidebarBtn {{ background: transparent; color: {t['text']}; border: none; border-radius: 8px;
+            padding: 8px 10px; text-align: left; font-size: 13px; }}
+        QPushButton#chatSidebarBtn:hover {{ background: {t['input']}; }}
+        QLineEdit#chatSidebarSearch {{ background: {t['input']}; color: {t['text']}; border: none; border-radius: 8px; padding: 7px 10px; }}
+        QLabel#chatSidebarLabel {{ color: {t['secondary']}; font-size: 11px; padding: 4px 6px; }}
+        QListWidget#chatSidebarList {{ background: transparent; border: none; outline: none; color: {t['text']}; }}
+        QListWidget#chatSidebarList::item {{ padding: 8px 10px; border-radius: 8px; }}
+        QListWidget#chatSidebarList::item:hover {{ background: rgba(255, 255, 255, 0.045); }}
+        QListWidget#chatSidebarList::item:selected {{ background: rgba(255, 255, 255, 0.09); color: #FFFFFF; }}
+        QDialog#settingsDialog {{ background: {t['bg']}; }}
+        QFrame#comboPopup {{ background: transparent; border: none; }}
+        QComboBox QAbstractItemView {{ background: {t['card']}; color: {t['text']}; border: 1px solid {t['border']}; border-radius: 12px;
+            padding: 6px; outline: 0; selection-background-color: {t['accent_soft']}; selection-color: {t['text']}; }}
+        QComboBox QAbstractItemView::item {{ min-height: 26px; padding: 4px 12px; border-radius: 8px; }}
+        QComboBox QAbstractItemView::item:hover {{ background: {t['input']}; }}
+        QComboBox QAbstractItemView::item:selected {{ background: {t['accent_soft']}; color: {t['accent']}; }}
+        QComboBox#inputBarCombo {{ background: transparent; color: {t['secondary']}; border: none; padding: 4px 8px; font-size: 12px; }}
+        QComboBox#inputBarCombo:hover {{ color: {t['text']}; }}
+        QComboBox#inputBarCombo QLineEdit {{ background: transparent; border: none; color: {t['secondary']}; }}
+        QComboBox#inputBarCombo::drop-down {{ border: none; width: 14px; }}
+        QLabel#modelBarBadge {{ color: {t['secondary']}; font-size: 12px; padding: 4px 8px; }}
+        QDialog#settingsDialog QScrollArea, QDialog#settingsDialog QWidget#settingsPage, QDialog#settingsDialog QStackedWidget {{ background: {t['bg']}; border: none; }}
+        QDialog#settingsDialog QLabel {{ color: {t['text']}; background: transparent; }}
+        QFrame#settingsCard {{ background: {t['card']}; border: 1px solid {t['border']}; border-radius: 12px; }}
+        QFrame#settingsCard QLabel {{ background: transparent; }}
+        QDialog#settingsDialog QPushButton {{ background: {t['input']}; color: {t['text']}; border: 1px solid {t['border']};
+            border-radius: 8px; padding: 8px 14px; text-align: left; }}
+        QDialog#settingsDialog QPushButton:hover {{ background: {t['user']}; border-color: {t['accent']}; }}
+        QDialog#settingsDialog QPushButton:disabled {{ color: {t['secondary']}; }}
+        QListWidget#settingsCats {{ background: {t['sidebar']}; border: none; border-right: 1px solid {t['border']}; outline: none; padding: 10px 6px; color: {t['text']}; }}
+        QListWidget#settingsCats::item {{ padding: 9px 12px; border-radius: 8px; }}
+        QListWidget#settingsCats::item:selected {{ background: rgba(255, 255, 255, 0.09); color: #FFFFFF; }}
+        QTabBar#chatTabBar {{ background: transparent; border: none; }}
+        QTabBar#chatTabBar::tab {{ background: transparent; color: {t['secondary']}; border: none;
+            border-radius: 8px; padding: 6px 12px; margin: 0 2px; font-size: 12px; font-weight: 500; }}
+        QTabBar#chatTabBar::tab:selected {{ background: {t['input']}; color: {t['text']}; border: none; }}
+        QTabBar#chatTabBar::tab:!selected:hover {{ background: {t['input']}; color: {t['text']}; }}
+        QPushButton#newTabButton {{ background: transparent; border: none; color: {t['secondary']}; font-size: 16px; }}
+        QPushButton#newTabButton:hover {{ background: {t['input']}; color: {t['text']}; border-radius: 8px; }}
+        QFrame#assistantCard {{ background: transparent; border: none; }}
+        QFrame#userCard {{ background: {t['user']}; border: none; border-radius: 18px; }}
+        QLabel#messageTimestamp {{ color: #5C5C5C; font-size: 10px; }}
+        QTextEdit#inputField {{ background: {t['input']}; border: 1px solid {t['border']}; border-radius: 22px;
+            padding: 10px 18px; color: {t['text']}; font-size: 14px; }}
+        QTextEdit#inputField:focus {{ border: 1px solid #3C3C3C; }}
+        QPushButton#sendButton {{ background: {t['accent']}; color: #0B0B0B; border: none; border-radius: 20px;
+            font-size: 13px; font-weight: 700; padding: 0 16px; }}
+        QPushButton#sendButton:hover {{ background: #5AD6EC; }}
+        QPushButton#sendButton:disabled {{ background: #2A2A2A; color: #6A6A6A; }}
+        QPushButton#stopButton {{ background: transparent; color: {t['danger']}; border: 1px solid {t['danger']};
+            border-radius: 20px; padding: 0 16px; font-weight: 600; }}
+        QPushButton#secondaryButton {{ background: transparent; border: none; border-radius: 16px; }}
+        QPushButton#secondaryButton:hover {{ background: {t['input']}; }}
+        QPushButton#actionButton {{ background: transparent; border: 1px solid {t['border']}; color: {t['secondary']};
+            border-radius: 10px; padding: 8px 12px; font-weight: 500; }}
+        QPushButton#actionButton:hover {{ background: {t['input']}; color: {t['text']}; }}
+        QPushButton#terminalToggleButton {{ background: transparent; border: none; color: {t['secondary']};
+            font-family: "{ff}", "Segoe UI", sans-serif; font-size: 12px; padding: 0 8px; }}
+        QPushButton#terminalToggleButton:hover {{ color: {t['text']}; background: {t['input']}; border-radius: 8px; }}
+        QPushButton#scrollBottomButton {{ background: {t['input']}; color: {t['text']}; border: 1px solid {t['border']};
+            border-radius: 18px; padding: 0px; font-size: 18px; }}
+        QPushButton#scrollBottomButton:hover {{ background: {t['border']}; }}
+        QFrame#codeBlock {{ background: {t['code']}; border: 1px solid {t['border']}; border-radius: 12px; }}
+        QFrame#toolResultCard {{ background: {t['card']}; border: 1px solid {t['border']}; border-radius: 12px; }}
+        QFrame#toolResultCard[failed="true"] {{ background: {_alpha_color(t['danger'], 0.07)}; border: 1px solid {_alpha_color(t['danger'], 0.35)}; }}
+        QFrame#sidebar, QScrollArea#sidebarScroll {{ background: {t['sidebar']}; border: none; border-right: 1px solid {t['border']}; }}
+        QScrollArea#sidebarScroll > QWidget > QWidget {{ background: {t['sidebar']}; }}
+        QFrame#sidebarCard {{ background: transparent; border: none; }}
+        QFrame#terminalPanel {{ background: #131313; border: none; border-top: 1px solid {t['border']}; }}
+        QTextEdit#terminalOutput {{ background: #131313; border: none; }}
+        QScrollBar:vertical {{ background: transparent; width: 10px; margin: 2px 2px 2px 2px; border: none; }}
+        QScrollBar::handle:vertical {{ background: #5C5C5C; border-radius: 3px; min-height: 36px; margin: 0px 2px; }}
+        QScrollBar::handle:vertical:hover {{ background: #7A7A7A; }}
+        QScrollBar::handle:vertical:pressed {{ background: #8E8E8E; }}
+        QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0px; background: none; }}
+        QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
+        QScrollBar:horizontal {{ background: transparent; height: 10px; margin: 2px; border: none; }}
+        QScrollBar::handle:horizontal {{ background: #5C5C5C; border-radius: 3px; min-width: 36px; margin: 2px 0px; }}
+        QScrollBar::handle:horizontal:hover {{ background: #7A7A7A; }}
+        QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{ width: 0px; background: none; }}
+        QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{ background: transparent; }}
+    """
+
+
 def build_style(theme: dict[str, str], font_family: str = "Inter") -> str:
     """Genera el QSS completo para el tema seleccionado, con estética HUD/Cyberpunk pulida.
 
@@ -2038,7 +2243,7 @@ def build_style(theme: dict[str, str], font_family: str = "Inter") -> str:
     (el que ya esté activo en QApplication) sin necesitar dos rutas de
     código distintas.
     """
-    return f"""
+    _base_qss = f"""
         QWidget {{
             font-family: "{font_family}", "Segoe UI", sans-serif;
         }}
@@ -2188,15 +2393,15 @@ def build_style(theme: dict[str, str], font_family: str = "Inter") -> str:
         }}
 
         QFrame#errorCard {{
-            background: transparent;
+            background: {_alpha_color(theme["danger"], 0.08)};
             border: none;
-            border-left: 3px solid {theme["danger"]};
+            border-radius: 12px;
         }}
 
         QFrame#warningCard {{
-            background: transparent;
+            background: {_alpha_color(theme["warning"], 0.08)};
             border: none;
-            border-left: 3px solid {theme["warning"]};
+            border-radius: 12px;
         }}
 
         QLabel#messageSender {{
@@ -2253,10 +2458,10 @@ def build_style(theme: dict[str, str], font_family: str = "Inter") -> str:
             background-color: {theme["accent"]};
             color: white;
             border: none;
-            border-radius: 14px;
-            padding: 5px 18px;
-            font-size: 11px;
-            font-weight: 700;
+            border-radius: 18px;
+            padding: 0px;
+            font-size: 18px;
+            font-weight: 400;
         }}
 
         QPushButton#scrollBottomButton:hover {{
@@ -2417,12 +2622,12 @@ def build_style(theme: dict[str, str], font_family: str = "Inter") -> str:
         QFrame#toolResultCard {{
             background-color: {theme["card"]};
             border: 1px solid {theme["border"]};
-            border-left: 3px solid {theme["accent"]};
-            border-radius: 8px;
+            border-radius: 12px;
         }}
 
         QFrame#toolResultCard[failed="true"] {{
-            border-left: 3px solid {theme["danger"]};
+            background-color: {_alpha_color(theme["danger"], 0.07)};
+            border: 1px solid {_alpha_color(theme["danger"], 0.35)};
         }}
 
         QPushButton#toolResultCopyButton {{
@@ -2559,20 +2764,25 @@ def build_style(theme: dict[str, str], font_family: str = "Inter") -> str:
         }}
 
         QScrollBar:vertical {{
-            background: {theme["sidebar"]};
-            width: 8px;
-            margin: 0;
+            background: transparent;
+            width: 10px;
+            margin: 2px;
             border: none;
         }}
 
         QScrollBar::handle:vertical {{
-            background: {theme["border"]};
-            border-radius: 4px;
-            min-height: 25px;
+            background: #5C5C5C;
+            border-radius: 3px;
+            min-height: 36px;
+            margin: 0px 2px;
         }}
 
         QScrollBar::handle:vertical:hover {{
-            background: {theme["accent"]};
+            background: #7A7A7A;
+        }}
+
+        QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
+            background: transparent;
         }}
 
         QScrollBar::add-line:vertical,
@@ -2749,6 +2959,13 @@ def build_style(theme: dict[str, str], font_family: str = "Inter") -> str:
             color: {theme["text"]};
         }}
     """
+    _serif_qss = ""
+    if os.environ.get("SOVNODE_CHAT_FONT", "serif").strip().lower() != "sans":
+        _serif_qss = (
+            '\nQTextBrowser#assistantText { font-family: "Source Serif 4", Georgia, "Times New Roman", serif; '
+            'font-size: %dpx; }\n' % _UIZ.chat_px(17)
+        )
+    return _base_qss + (_minimal_qss(theme, font_family) if theme.get("minimal") else "") + _serif_qss
 
 
 class _SpinnerWidget(QWidget):
@@ -2822,46 +3039,289 @@ class _SpinnerWidget(QWidget):
         painter.drawArc(rect, start, span)
 
 
+class _NodeOrbitWidget(QWidget):
+    """
+    Animacion de carga propia de SovNode ("Sovereign Node"): un nucleo que
+    pulsa y tres particulas que orbitan a su alrededor dejando una estela.
+    Dibujada con QPainter (sin assets externos), un QTimer a ~60 fps.
+    """
+
+    def __init__(self, parent: Optional[QWidget] = None, size: int = 22,
+                 color: str = "#58A6FF", accent: str = "#22D3EE") -> None:
+        super().__init__(parent)
+        self._c = QColor(color)
+        self._a = QColor(accent)
+        self._t = 0.0
+        import random as _rnd   # 3-dic: un estilo distinto en cada respuesta
+        self._estilo = _rnd.choice(("orbita", "pulso", "barras", "puntos", "arco"))
+        self._should_spin = False
+        self._frozen = False
+        self.setFixedSize(size, size)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self._timer = QTimer(self)
+        self._timer.setInterval(16)
+        self._timer.timeout.connect(self._tick)
+
+    def _tick(self) -> None:
+        self._t += 0.016
+        self.update()
+
+    def start(self) -> None:
+        self._should_spin = True
+        if self.isVisible() and not self._timer.isActive():
+            self._timer.start()
+
+    def stop(self) -> None:
+        self._should_spin = False
+        if self._timer.isActive():
+            self._timer.stop()
+
+    def freeze(self) -> None:
+        """Deja el nodo quieto y atenuado (turno terminado)."""
+        self.stop()
+        self._frozen = True
+        self.update()
+
+    def unfreeze(self) -> None:
+        self._frozen = False
+        self.start()
+
+    def hideEvent(self, event) -> None:
+        if self._timer.isActive():
+            self._timer.stop()
+        super().hideEvent(event)
+
+    def showEvent(self, event) -> None:
+        if self._should_spin and not self._timer.isActive():
+            self._timer.start()
+        super().showEvent(event)
+
+    def paintEvent(self, event) -> None:
+        import math
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w = float(self.width())
+        cx = cy = w / 2.0
+        R = w / 2.0 - 2.5
+        base_alpha = 110 if self._frozen else 255
+        if getattr(self, "_estilo", "orbita") != "orbita":
+            _f = getattr(self, "_pintar_" + self._estilo, None)
+            if _f is not None:
+                _f(p, w, cx, cy, R, base_alpha)
+                return
+
+        ring = QColor(self._c)
+        ring.setAlpha(40 if not self._frozen else 25)
+        pen = QPen(ring)
+        pen.setWidthF(1.0)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(QPointF(cx, cy), R, R)
+        p.setPen(Qt.PenStyle.NoPen)
+
+        pulse = 0.5 + 0.5 * math.sin(self._t * 3.2) if not self._frozen else 0.3
+        core_r = w * 0.11 + w * 0.045 * pulse
+        glow = QRadialGradient(cx, cy, core_r * 3.2)
+        g0 = QColor(self._a)
+        g0.setAlpha(int((110 + 90 * pulse) * (base_alpha / 255.0)))
+        g1 = QColor(self._a)
+        g1.setAlpha(0)
+        glow.setColorAt(0.0, g0)
+        glow.setColorAt(1.0, g1)
+        p.setBrush(QBrush(glow))
+        p.drawEllipse(QPointF(cx, cy), core_r * 3.2, core_r * 3.2)
+        core = QColor(self._c)
+        core.setAlpha(base_alpha)
+        p.setBrush(core)
+        p.drawEllipse(QPointF(cx, cy), core_r, core_r)
+
+        for i in range(3):
+            head = (self._t * 2.4 if not self._frozen else 0.0) + i * 2.0 * math.pi / 3.0
+            for k in range(7):
+                ang = head - k * 0.17
+                alpha = int(base_alpha * ((1.0 - k / 7.0) ** 1.7))
+                rad = (w * 0.075) * (1.0 - k * 0.09)
+                col = QColor(self._a if i == 0 else self._c)
+                col.setAlpha(alpha)
+                p.setBrush(col)
+                p.drawEllipse(
+                    QPointF(cx + R * math.cos(ang), cy + R * math.sin(ang)), rad, rad
+                )
+
+    # ---- 3-dic: otros estilos de carga (misma firma; quietos y atenuados cuando el turno termino) ----
+    def _pintar_pulso(self, p, w, cx, cy, R, base_alpha) -> None:
+        import math
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        t = 0.0 if self._frozen else self._t
+        for i in range(3):
+            f = (t * 0.7 + i / 3.0) % 1.0
+            col = QColor(self._a if i % 2 == 0 else self._c)
+            col.setAlpha(int(base_alpha * (1.0 - f) ** 0.9) if not self._frozen else 40)
+            pen = QPen(col)
+            pen.setWidthF(2.4)
+            p.setPen(pen)
+            r = R * (0.25 + 0.75 * f)
+            p.drawEllipse(QPointF(cx, cy), r, r)
+        p.setPen(Qt.PenStyle.NoPen)
+        core = QColor(self._c)
+        core.setAlpha(base_alpha)
+        p.setBrush(core)
+        rc = w * 0.12 + (w * 0.03 * (0.5 + 0.5 * math.sin(t * 5.0)))
+        p.drawEllipse(QPointF(cx, cy), rc, rc)
+
+    def _pintar_barras(self, p, w, cx, cy, R, base_alpha) -> None:
+        import math
+        p.setPen(Qt.PenStyle.NoPen)
+        n = 5
+        bw = w * 0.11
+        gap = w * 0.06
+        total = n * bw + (n - 1) * gap
+        x0 = cx - total / 2.0
+        t = 0.0 if self._frozen else self._t
+        for i in range(n):
+            h = w * (0.22 + 0.5 * (0.5 + 0.5 * math.sin(t * 5.0 + i * 0.9))) if not self._frozen else w * 0.3
+            col = QColor(self._a if i % 2 == 0 else self._c)
+            col.setAlpha(base_alpha)
+            p.setBrush(col)
+            p.drawRoundedRect(QRectF(x0 + i * (bw + gap), cy - h / 2.0, bw, h), bw / 2.0, bw / 2.0)
+
+    def _pintar_puntos(self, p, w, cx, cy, R, base_alpha) -> None:
+        import math
+        p.setPen(Qt.PenStyle.NoPen)
+        t = 0.0 if self._frozen else self._t
+        for i in range(3):
+            fase = math.sin(t * 6.0 - i * 0.9)
+            dy = -w * 0.18 * max(0.0, fase) if not self._frozen else 0.0
+            col = QColor(self._a if i == 1 else self._c)
+            col.setAlpha(base_alpha)
+            p.setBrush(col)
+            r = w * 0.09 + (w * 0.03 * max(0.0, fase) if not self._frozen else 0.0)
+            p.drawEllipse(QPointF(cx + (i - 1) * w * 0.27, cy + w * 0.08 + dy), r, r)
+
+    def _pintar_arco(self, p, w, cx, cy, R, base_alpha) -> None:
+        t = 0.0 if self._frozen else self._t
+        rect = QRectF(cx - R, cy - R, 2 * R, 2 * R)
+        pen0 = QPen(QColor(self._c.red(), self._c.green(), self._c.blue(), 40))
+        pen0.setWidthF(2.0)
+        p.setPen(pen0)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(rect)
+        for k in range(14):   # cola que se desvanece detras de la cabeza
+            ang = -(t * 260.0) - k * 9.0
+            col = QColor(self._a)
+            col.setAlpha(int(base_alpha * ((1.0 - k / 14.0) ** 1.1)))
+            pen = QPen(col)
+            pen.setWidthF(3.4)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            p.setPen(pen)
+            p.drawArc(rect, int(ang * 16), int(-9.5 * 16))
+
+
+class _ClickableRow(QWidget):
+    """Fila que emite `clicked` al presionarla (cabecera desplegable)."""
+
+    clicked = pyqtSignal()
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+        super().mousePressEvent(event)
+
+
 class ThinkingWidget(QWidget):
     """
-    Indicador de estado en vivo ("buscando en internet...", "generando
-    respuesta...") mientras se procesa un turno.
+    Indicador de estado en vivo mientras se procesa un turno, con una flecha
+    desplegable que muestra QUE esta haciendo SovNode exactamente: ruta
+    elegida, lecturas/ediciones de archivos, comandos, el texto corto que
+    escribe el modelo entre herramientas, llamadas a la nube (tokens y costo)
+    y la revision automatica. Todo sale de eventos que ya existen: costo
+    extra de $0 (no activa el razonamiento oculto del modelo).
 
-    Rediseño: se quitó por completo el marco/tarjeta (fondo + borde)
-    que tenía antes — queda como texto flotando directamente en el
-    flujo del chat, más parecido a un indicador de "escribiendo..."
-    minimalista que a una notificación en una caja. El emoji estático
-    que rotaba por intención (🔍/⚡/🧠...) se reemplazó por un spinner
-    circular animado a la izquierda: transmite "en progreso" de forma
-    más clara y consistente que cambiar de ícono cada vez. El texto
-    conserva un pulso sutil de opacidad (antes el widget ENTERO
-    parpadeaba entre 30-100%; ahora solo el texto, y en un rango más
-    suave, para que se lea como "vivo" sin resultar chicloso).
+    Al terminar el turno se "congela" y queda como "Trabajo 17s · 5 pasos"
+    para poder abrirlo despues.
     """
+
+    MAX_STEPS = 60
+    _STYLE = {
+        "route": ("#6E7681", "•"),
+        "tool": ("#8B92A5", "•"),
+        "tool_done": ("#3FB950", "✓"),
+        "model": ("#8B92A5", "•"),
+        "found": ("#3FB950", "✓"),
+        "cost": ("#6E7681", "•"),
+        "check": ("#3FB950", "✓"),
+        "warn": ("#F85149", "⚠"),
+        "info": ("#6E7681", "•"),
+    }
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.setObjectName("thinkingWidget")
+        self._expanded = False
+        self._frozen = False
+        self._steps = 0
+        self._actions = 0
+        self._last_step = ""
+        self._current_message = "Razonando respuesta..."
+        self._start_time = time.monotonic()
+        self._final_elapsed = 0
 
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(4, 6, 4, 6)
-        layout.setSpacing(8)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(4, 4, 4, 4)
+        root.setSpacing(4)
+        root.setAlignment(Qt.AlignmentFlag.AlignTop)
+        # Alto = solo lo que ocupa (antes el espacio sobrante del chat se repartía
+        # y el encabezado y los pasos quedaban muy separados al abrirlo).
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self._anim_h: Optional[QVariantAnimation] = None
 
-        self.spinner = _SpinnerWidget(self, diameter=15, color="#58A6FF")
-
-        self.text_label = QLabel("Razonando respuesta...")
+        self._header = _ClickableRow(self)
+        hl = QHBoxLayout(self._header)
+        hl.setContentsMargins(0, 2, 0, 2)
+        hl.setSpacing(9)
+        self.spinner = _NodeOrbitWidget(self._header, size=30)
+        self.text_label = QLabel(self._current_message)
         self.text_label.setStyleSheet(
             "color: #8B92A5; font-size: 12px; font-weight: 600; "
             "background: transparent; border: none;"
         )
+        self.chevron = QLabel("▸")
+        self.chevron.setStyleSheet(
+            "color: #6E7681; font-size: 11px; background: transparent; border: none;"
+        )
+        hl.addWidget(self.spinner)
+        hl.addWidget(self.text_label)
+        hl.addWidget(self.chevron)
+        hl.addStretch()
+        self._header.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self._header.clicked.connect(self.toggle)
+        root.addWidget(self._header)
 
-        layout.addWidget(self.spinner)
-        layout.addWidget(self.text_label)
-        layout.addStretch()
+        self._details = QFrame()
+        self._details.setObjectName("stepsDetails")
+        self._details.setStyleSheet(
+            "QFrame#stepsDetails { background: rgba(255, 255, 255, 0.035); border: none; border-radius: 10px; }"
+        )
+        self._steps_layout = QVBoxLayout(self._details)
+        self._steps_layout.setContentsMargins(12, 8, 10, 8)
+        self._steps_layout.setSpacing(4)
+        self._steps_layout.addStretch(1)  # los pasos quedan pegados arriba, sin repartirse
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        self._scroll.setWidget(self._details)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll.setContentsMargins(0, 0, 0, 0)
+        self._scroll.hide()
+        root.addWidget(self._scroll)
 
         self.opacity_effect = QGraphicsOpacityEffect(self.text_label)
         self.text_label.setGraphicsEffect(self.opacity_effect)
-
         self.timeline = QTimeLine(1400, self)
         self.timeline.setFrameRange(55, 100)
         self.timeline.setLoopCount(0)
@@ -2869,40 +3329,201 @@ class ThinkingWidget(QWidget):
             lambda f: self.opacity_effect.setOpacity(f / 100.0)
         )
         self.timeline.start()
-
         self.spinner.start()
 
-        self._current_message = "Razonando respuesta..."
-        self._start_time = time.monotonic()
         self.elapsed_timer = QTimer(self)
         self.elapsed_timer.setInterval(1000)
         self.elapsed_timer.timeout.connect(self._tick_elapsed)
         self.elapsed_timer.start()
 
+    # -- cabecera -------------------------------------------------------
+    def _suffix(self) -> str:
+        n = getattr(self, "_actions", 0)  # solo acciones reales (herramientas), no cada linea de log
+        if LF is not None and LF.ingles():
+            return (f" · {n} step" if n == 1 else f" · {n} steps") if n else ""
+        return (f" · {n} paso" if n == 1 else f" · {n} pasos") if n else ""
+
     def _tick_elapsed(self) -> None:
+        if self._frozen:
+            return
         elapsed = int(time.monotonic() - self._start_time)
-        self.text_label.setText(f"{self._current_message} ({elapsed}s)")
+        _msg = LF.traducir(self._current_message) if LF is not None and LF.ingles() else self._current_message
+        self.text_label.setText(f"{_msg} ({elapsed}s){self._suffix()}")
 
     def set_intent(self, icon: str, message: str) -> None:
-        """
-        Actualiza el mensaje de intención dinámicamente. `icon` se
-        recibe por compatibilidad con las señales existentes
-        (StreamTurnWorker sigue emitiendo un emoji por intención) pero
-        ya no se muestra: el spinner reemplaza esa función visual, así
-        que no hace falta tocar ningún llamador existente.
-
-        El contador de segundos NO se reinicia por fase — mide el
-        tiempo total del turno, no el de la fase actual: mezclar ambas
-        semánticas (a veces "desde que arrancó el turno", a veces "desde
-        que cambió de fase") confundiría más de lo que aclara.
-        """
+        # `icon` se mantiene por compatibilidad con las senales existentes.
+        # Si hay un pensamiento/accion REAL reciente en la cabecera, no lo pisa una etiqueta generica.
+        if time.monotonic() - getattr(self, "_live_ts", 0.0) < 6.0 and getattr(self, "_live_text", ""):
+            return
         self._current_message = message
         self._tick_elapsed()
+
+    def _set_live_headline(self, text: str) -> None:
+        t = " ".join((text or "").split())
+        if len(t) > 95:
+            t = t[:94].rstrip() + "\u2026"
+        if not t:
+            return
+        self._live_text = t
+        self._live_ts = time.monotonic()
+        self._current_message = t
+        self._tick_elapsed()
+
+    def step_count(self) -> int:
+        return self._steps
+
+    # -- pasos ----------------------------------------------------------
+    def add_step(self, kind: str, text: str, force: bool = False) -> None:
+        import html as _html
+        text = (text or "").strip()
+        if not text or (self._frozen and not force):
+            return
+        if kind == "tool_silent":
+            if not self._frozen:
+                self._actions += 1
+                self._tick_elapsed()
+            return
+        key = f"{kind}|{text}"
+        if key == self._last_step:
+            return
+        self._last_step = key
+        color, glyph = self._STYLE.get(kind, self._STYLE["info"])
+        _en_ui = LF is not None and LF.ingles()
+        text = text.replace("fast_path", "fast" if _en_ui else "rápida").replace("slow_path", "deep" if _en_ui else "profunda")
+        _tecnico = text
+        if os.environ.get("SOVNODE_PASOS_HUMANOS", "1") != "0":   # 3-dic: frases humanas; el texto tecnico queda en el tooltip
+            try:
+                from pensamientos_humanos import humanizar_paso as _hp
+                text = _hp(kind, text)
+            except Exception:
+                pass
+        lbl = QLabel(
+            f'<div style="line-height:135%"><span style="color:{color}">{glyph}</span>'
+            f'&nbsp;&nbsp;{_html.escape(text)}</div>'
+        )
+        lbl.setTextFormat(Qt.TextFormat.RichText)
+        lbl.setWordWrap(True)
+        lbl.setToolTip(_tecnico if _tecnico == text else (text + ("\n\nTechnical detail: " if _en_ui else "\n\nDetalle técnico: ") + _tecnico))
+        lbl.setStyleSheet(
+            "color: #B4BCC9; font-size: 12px; background: transparent; border: none; "
+            "border-bottom: 1px solid #20252d; padding: 5px 0;"
+        )
+        lbl.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
+        self._steps_layout.insertWidget(self._steps_layout.count() - 1, lbl)
+        self._steps += 1
+        if kind in ("model", "tool", "tool_done") and not self._frozen:
+            self._set_live_headline(text)
+        if kind == "tool":
+            self._actions += 1
+        if self._steps > self.MAX_STEPS:
+            old = self._steps_layout.takeAt(0)
+            if old and old.widget():
+                old.widget().deleteLater()
+            self._steps -= 1
+        self._tick_elapsed()
+        if self._expanded:
+            self._resize_details()
+
+    def _resize_details(self) -> None:
+        w = max(240, self._scroll.viewport().width() or self.width() or 600)
+        lay = self._details.layout()
+        h = lay.totalHeightForWidth(w) if lay.hasHeightForWidth() else self._details.sizeHint().height()
+        h = max(20, min(320, max(h, 1) + 6))
+        if self._anim_h is None or self._anim_h.state() != QAbstractAnimation.State.Running:
+            self._scroll.setFixedHeight(h)
+            self.updateGeometry()
+        bar = self._scroll.verticalScrollBar()
+        QTimer.singleShot(0, lambda: bar.setValue(bar.maximum()))
+
+    def _target_height(self) -> int:
+        w = max(240, self._scroll.viewport().width() or self.width() or 600)
+        lay = self._details.layout()
+        h = lay.totalHeightForWidth(w) if lay.hasHeightForWidth() else self._details.sizeHint().height()
+        return max(20, min(320, max(h, 1) + 6))
+
+    def _animate_height(self, start: int, end: int, on_done=None) -> None:
+        """Abrir/cerrar suave: el panel crece o se encoge en vez de saltar."""
+        if self._anim_h is not None:
+            self._anim_h.stop()
+        anim = QVariantAnimation(self)
+        anim.setStartValue(start)
+        anim.setEndValue(end)
+        anim.setDuration(220)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic if end > start else QEasingCurve.Type.InCubic)
+
+        def _step(v) -> None:
+            self._scroll.setFixedHeight(int(v))
+            self.updateGeometry()
+
+        anim.valueChanged.connect(_step)
+        if on_done is not None:
+            anim.finished.connect(on_done)
+        self._anim_h = anim
+        anim.start()
+
+    def toggle(self) -> None:
+        if self._steps == 0:
+            if self._frozen:
+                return
+            # en curso y todavia sin pasos: se puede abrir igual y se explica que esta pasando
+            _seg = int(time.monotonic() - self._start_time)
+            _en = self._current_message.lower().startswith(("synth", "reason", "think", "work", "search", "read", "writ", "plan", "check"))
+            self.add_step("info", ("%s (%ds). Steps show up here as each model call finishes; the first call for a 3D page usually takes 30-60 s."
+                                   if _en else "%s (%ds). Los pasos aparecen aqui a medida que terminan las llamadas al modelo; "
+                                   "la primera de una pagina 3D suele tardar 30-60 s.") % (self._current_message.rstrip("."), _seg), force=True)
+            if self._steps == 0:
+                return
+        self._expanded = not self._expanded
+        self.chevron.setText("▾" if self._expanded else "▸")
+        if self._expanded:
+            self._scroll.setFixedHeight(0)
+            self._scroll.setVisible(True)
+            self._animate_height(0, self._target_height(),
+                                 on_done=lambda: self._scroll.verticalScrollBar().setValue(
+                                     self._scroll.verticalScrollBar().maximum()))
+        else:
+            self._animate_height(self._scroll.height(), 0,
+                                 on_done=lambda: (self._scroll.setVisible(False), self.updateGeometry()))
+
+    # -- ciclo de vida ----------------------------------------------------
+    def freeze(self) -> None:
+        """Turno terminado: sin animacion, queda un resumen desplegable."""
+        if self._frozen:
+            return
+        if not self._final_elapsed:
+            self._final_elapsed = int(time.monotonic() - self._start_time)
+        self._frozen = True
+        self.stop()
+        self.spinner.freeze()
+        self.opacity_effect.setOpacity(1.0)
+        self.text_label.setText(("Worked %ss" if LF is not None and LF.ingles() else "Trabajó %ss") % self._final_elapsed + self._suffix())
+        self.text_label.setStyleSheet(
+            "color: #6E7681; font-size: 12px; font-weight: 600; "
+            "background: transparent; border: none;"
+        )
+
+    def resume(self, message: str) -> None:
+        """Reanima el MISMO indicador (p. ej. mientras se comprime la memoria)."""
+        self._frozen = False
+        self.spinner.unfreeze()
+        self.timeline.start()
+        self._start_time = time.monotonic()  # el contador mide la compresion, no el turno
+        self.elapsed_timer.start()
+        self._current_message = message
+        self.text_label.setStyleSheet(
+            "color: #8B92A5; font-size: 12px; font-weight: 600; "
+            "background: transparent; border: none;"
+        )
+        self.text_label.setText(f"{message}{self._suffix()}")
+
+    def settle(self) -> None:
+        """Vuelve al resumen quieto 'Trabajo Ns · N pasos' (sin recalcular el tiempo)."""
+        self.freeze()
 
     def stop(self) -> None:
         if hasattr(self, "timeline") and self.timeline:
             self.timeline.stop()
-        if hasattr(self, "spinner") and self.spinner:
+        if hasattr(self, "spinner") and self.spinner and not self._frozen:
             self.spinner.stop()
         if hasattr(self, "elapsed_timer") and self.elapsed_timer:
             self.elapsed_timer.stop()
@@ -2946,6 +3567,24 @@ def _apply_bottom_gradient(pixmap: QPixmap, height_fraction: float = 0.7) -> QPi
     painter.fillRect(0, int(gradient_top), result.width(), int(h - gradient_top) + 1, gradient)
     painter.end()
     return result
+
+
+class _AclarWorker(QThread):
+    """Pregunta al modelo (llamada minima) si hay que mostrar la tarjeta de preguntas, sin congelar la ventana.
+    Emite la lista de tarjetas ([] = no preguntar) o None si algo falla (entonces se usan las reglas de palabras)."""
+    listo = pyqtSignal(object)
+
+    def __init__(self, texto: str, lang: str, clave: str, modelo: str) -> None:
+        super().__init__()
+        self._t, self._l, self._k, self._m = texto, lang, clave, modelo
+
+    def run(self) -> None:
+        res = None
+        try:
+            res = ACL.decidir(self._t, ACL.llamar_anthropic(self._k, self._m), self._l)
+        except Exception:
+            res = None
+        self.listo.emit(res)
 
 
 class _ThumbnailLoader(QThread):
@@ -3302,8 +3941,7 @@ class WebSearchResultsWidget(QFrame):
             QFrame#webCard {
                 background-color: #2A2410;
                 border: 1px solid #F2C14E;
-                border-left: 4px solid #F2C14E;
-                border-radius: 10px;
+                border-radius: 12px;
             }
             QLabel { color: #F2E3B8; font-size: 11px; }
         """)
@@ -3364,8 +4002,133 @@ def _select_tts_voice_id(voices, target_is_es: bool) -> Optional[str]:
     return None
 
 
+_TTS_REGIONES = {"ES": "España", "MX": "México", "AR": "Argentina", "CO": "Colombia", "CL": "Chile", "PE": "Perú", "VE": "Venezuela",
+                 "US": "Estados Unidos", "GB": "Reino Unido", "AU": "Australia", "CA": "Canadá", "IN": "India", "IE": "Irlanda", "ZA": "Sudáfrica", "NZ": "Nueva Zelanda"}
+_TTS_IDIOMAS = {"es": "Español", "en": "English", "pt": "Português", "fr": "Français", "de": "Deutsch", "it": "Italiano"}
+
+
+def _tts_locale(voice_id: str, name: str, langs: str = ""):
+    """('es', 'MX') a partir del id/nombre de una voz SAPI5 (p. ej. ...TTS_MS_ES-MX_SABINA_11.0 o 'Sabina Desktop - Spanish (Mexico)')."""
+    txt = "%s %s %s" % (voice_id, name, langs)
+    m = re.search(r"[_\\ ]([A-Za-z]{2})-([A-Za-z]{2})(?:[_ ]|$)", txt)
+    if m:
+        return m.group(1).lower(), m.group(2).upper()
+    low = txt.lower()
+    for pref, code in (("spanish", "es"), ("english", "en"), ("portuguese", "pt"), ("french", "fr"), ("german", "de"), ("italian", "it")):
+        if pref in low:
+            return code, ""
+    return "", ""
+
+
+def _tts_etiqueta(voice_id: str, name: str, langs: str = "") -> str:
+    lang, reg = _tts_locale(voice_id, name, langs)
+    limpio = re.sub(r"^Microsoft\s+", "", name or voice_id).split(" - ")[0].replace(" Desktop", "").strip()
+    idioma = _TTS_IDIOMAS.get(lang, lang.upper() or "?")
+    return "%s  (%s%s)" % (limpio, idioma, (" · " + _TTS_REGIONES.get(reg, reg)) if reg else "")
+
+
+_PS_VOCES = ("[Console]::OutputEncoding=[Text.Encoding]::UTF8; Add-Type -AssemblyName System.Speech; "
+             "(New-Object System.Speech.Synthesis.SpeechSynthesizer).GetInstalledVoices() | Where-Object { $_.Enabled } | "
+             "ForEach-Object { $_.VoiceInfo.Name + '|' + $_.VoiceInfo.Culture.Name }")
+
+
+def _ps_flags():
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+class _VoiceListWorker(QThread):
+    """Lista las voces de Windows con PowerShell (System.Speech) en un hilo aparte y SIN COM dentro de SovNode.
+    (30-nov: pyttsx3/SAPI5 daba 'access violation' en Python 3.14 y tumbaba la app.)"""
+    listo = pyqtSignal(list)
+
+    def run(self) -> None:
+        voces = []
+        try:
+            r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", _PS_VOCES], capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=25, creationflags=_ps_flags())
+            for linea in (r.stdout or "").splitlines():
+                if "|" in linea:
+                    nombre, cultura = linea.strip().split("|", 1)
+                    if nombre:
+                        voces.append((nombre, nombre, cultura))   # (id, nombre, idiomas): el id ES el nombre de la voz
+        except Exception as exc:
+            print("[TTS voces]:", exc)
+        self.listo.emit(voces)
+
+
+class _FadeDialog(QDialog):
+    """Dialogo que aparece con fundido (opacidad 0->1) y se cierra con fundido (1->0). (30-nov)"""
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        try:
+            self._cerrando = False
+            self.setWindowOpacity(0.0)
+            a = QPropertyAnimation(self, b"windowOpacity", self)
+            a.setDuration(200)
+            a.setStartValue(0.0)
+            a.setEndValue(1.0)
+            a.setEasingCurve(QEasingCurve.Type.OutCubic)
+            self._fade_anim = a
+            a.start()
+        except Exception:
+            pass
+
+    def done(self, r: int) -> None:
+        if getattr(self, "_cerrando", False) or not self.isVisible():
+            super().done(r)
+            return
+        try:
+            self._cerrando = True
+            a = QPropertyAnimation(self, b"windowOpacity", self)
+            a.setDuration(150)
+            a.setStartValue(float(self.windowOpacity()))
+            a.setEndValue(0.0)
+            a.setEasingCurve(QEasingCurve.Type.InQuad)
+
+            def _fin():
+                self._cerrando = False
+                QDialog.done(self, r)
+                self.setWindowOpacity(1.0)
+
+            a.finished.connect(_fin)
+            self._fade_anim = a
+            a.start()
+        except Exception:
+            self._cerrando = False
+            super().done(r)
+
+
+_PS_HABLAR = (
+    "$file='__FILE__'; $voice='__VOICE__'; $lang='__LANG__'; $rate=__RATE__\n"
+    "[Console]::OutputEncoding=[Text.Encoding]::UTF8\n"
+    "Add-Type -AssemblyName System.Speech\n"
+    "$s=New-Object System.Speech.Synthesis.SpeechSynthesizer\n"
+    "$ok=$false\n"
+    "if($voice){ try{ $s.SelectVoice($voice); $ok=$true }catch{} }\n"
+    "if(-not $ok -and $lang){\n"
+    "  $vs=@($s.GetInstalledVoices() | Where-Object { $_.Enabled -and $_.VoiceInfo.Culture.TwoLetterISOLanguageName -eq $lang })\n"
+    "  $pref=$vs | Where-Object { $_.VoiceInfo.Culture.Name -eq $(if($lang -eq 'es'){'es-ES'}else{'en-US'}) } | Select-Object -First 1\n"
+    "  if(-not $pref){ $pref=$vs | Select-Object -First 1 }\n"
+    "  if($pref){ try{ $s.SelectVoice($pref.VoiceInfo.Name) }catch{} }\n"
+    "}\n"
+    "$s.Rate=$rate\n"
+    "$t=[IO.File]::ReadAllText($file,[Text.Encoding]::UTF8)\n"
+    "$s.Speak($t)\n"
+)
+
+
+def _tts_rate_sapi(pct: int) -> int:
+    """% de velocidad (50-200) -> 'Rate' de SAPI (-10..10, escala ~3^(r/10)): 50% ~ -6, 100% = 0, 200% ~ +6."""
+    import math
+    pct = max(50, min(200, int(pct)))
+    return max(-10, min(10, round(10 * math.log(pct / 100.0) / math.log(3))))
+
+
 class TTSWorker(QThread):
-    """Hilo secundario que sintetiza texto a voz y permite detención inmediata en Windows."""
+    """Lee el texto en voz alta con la voz de Windows, en un PROCESO APARTE (PowerShell + System.Speech).
+    30-nov: antes usaba pyttsx3/SAPI5 dentro de SovNode y daba 'access violation' (Python 3.14) que tumbaba toda la app.
+    Ahora, si la voz falla, solo muere ese proceso; parar = matar el proceso."""
 
     finished_speech = pyqtSignal()
 
@@ -3373,54 +4136,59 @@ class TTSWorker(QThread):
         super().__init__()
         self.text = text
         self.lang = lang
-        self._engine = None
+        self._proc = None
+        self._detenido = False
 
     def run(self) -> None:
         clean_text = re.sub(r'[*_#`\-\[\]\(\)]', '', self.text).strip()
         if not clean_text:
             self.finished_speech.emit()
             return
-
+        tmpdir = None
         try:
-            import pythoncom
-            pythoncom.CoInitialize()
-        except ImportError:
-            pass
-
-        try:
-            import pyttsx3
-
-            self._engine = pyttsx3.init()
-            self._engine.setProperty('rate', 165)
-
-            voices = self._engine.getProperty('voices')
-            target_is_es = "es" in self.lang.lower() or "spa" in self.lang.lower()
-
-            selected_voice_id = _select_tts_voice_id(voices, target_is_es)
-            if selected_voice_id:
-                self._engine.setProperty('voice', selected_voice_id)
-
-            self._engine.say(clean_text)
-            self._engine.runAndWait()
+            import tempfile
+            tmpdir = tempfile.mkdtemp(prefix="sovnode_tts_")
+            f_txt = os.path.join(tmpdir, "texto.txt")
+            f_ps = os.path.join(tmpdir, "hablar.ps1")
+            with open(f_txt, "w", encoding="utf-8") as fh:
+                fh.write(clean_text)
+            qs = QSettings("SovNode", "SovNode")
+            try:
+                pct = int(qs.value("tts/rate_pct", 100))
+            except Exception:
+                pct = 100
+            rate = _tts_rate_sapi(pct)
+            es = "es" in self.lang.lower() or "spa" in self.lang.lower()
+            pref = qs.value("tts/lang", "auto", type=str)
+            lang2 = pref if pref in ("es", "en") else ("es" if es else "en")
+            voz = qs.value("tts/voice_id", "", type=str) or ""
+            if self._detenido:
+                return
+            _q = lambda x: str(x).replace("'", "''")
+            with open(f_ps, "w", encoding="utf-8-sig") as fh:
+                fh.write(_PS_HABLAR.replace("__FILE__", _q(f_txt)).replace("__VOICE__", _q(voz)).replace("__LANG__", _q(lang2)).replace("__RATE__", str(int(rate))))
+            self._proc = subprocess.Popen(
+                ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", f_ps],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=_ps_flags())
+            self._proc.wait()
         except Exception as exc:
             print(f"[TTS Error]: {exc}")
         finally:
-            try:
-                import pythoncom
-                pythoncom.CoUninitialize()
-            except ImportError:
-                pass
-
+            if tmpdir:
+                with contextlib.suppress(Exception):
+                    shutil.rmtree(tmpdir, ignore_errors=True)
         self.finished_speech.emit()
 
     def stop(self) -> None:
-        """Fuerza la parada inmediata del motor de voz."""
-        if self._engine:
-            try:
-                self._engine.stop()
-            except Exception:
-                pass
-        self.terminate()
+        """Parada inmediata: mata el proceso de voz (el hilo termina solo)."""
+        self._detenido = True
+        try:
+            if self._proc is not None and self._proc.poll() is None:
+                self._proc.kill()
+        except Exception:
+            pass
+        with contextlib.suppress(Exception):
+            self.wait(1500)
 
 
 class PromptTextEdit(QTextEdit):
@@ -3433,16 +4201,30 @@ class PromptTextEdit(QTextEdit):
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.setAcceptDrops(True)
-        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        # 5-dic: la barra de scroll quedaba pegada a la flecha; el texto largo igual se mueve con la rueda y el cursor
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._margen_abajo = 0   # alto reservado para la fila del chip de carpeta (lo fija MainWindow)
         self.textChanged.connect(self._adjust_height)
         self.setMinimumHeight(50)
-        self.setMaximumHeight(150)
+        self.setMaximumHeight(380)
         self._adjust_height()
+
+    def _tope_altura(self) -> int:
+        """La caja crece con el texto hasta ~45% de la ventana (minimo 150, maximo 420 px); despues aparece scroll."""
+        try:
+            w = self.window()
+            h = w.height() if w is not None else 800
+            return max(150, min(420, int(h * 0.45)))
+        except Exception:
+            return 150
 
     def _adjust_height(self) -> None:
         """Ajusta la altura dinámicamente en función del contenido del documento."""
+        tope = self._tope_altura()
+        self.setMaximumHeight(tope)
         doc_height = self.document().size().height()
-        new_height = max(50, min(150, int(doc_height) + 20))
+        extra = int(getattr(self, "_margen_abajo", 0) or 0)
+        new_height = max(50 + extra, min(tope, int(doc_height) + 20 + extra))
         self.setFixedHeight(new_height)
 
     def keyPressEvent(self, event) -> None:
@@ -3481,12 +4263,7 @@ class PromptTextEdit(QTextEdit):
 
     def dragEnterEvent(self, event) -> None:
         if event.mimeData().hasUrls():
-            valid = any(
-                url.isLocalFile()
-                and Path(url.toLocalFile()).suffix.lower()
-                in (SUPPORTED_DROP_EXTENSIONS | SUPPORTED_IMAGE_DROP_EXTENSIONS)
-                for url in event.mimeData().urls()
-            )
+            valid = any(url.isLocalFile() for url in event.mimeData().urls())   # 5-dic: lo no soportado se avisa al soltar
             if valid:
                 event.acceptProposedAction()
                 return
@@ -3509,7 +4286,10 @@ class PromptTextEdit(QTextEdit):
                 inserted = True
                 continue
 
-            if suffix not in SUPPORTED_DROP_EXTENSIONS:
+            if suffix not in TEXT_ATTACH_EXTENSIONS:
+                _w = self.window()
+                if hasattr(_w, "_avisar_no_adjuntable"):
+                    _w._avisar_no_adjuntable(str(file_path))
                 continue
             # BLINDAJE (pedido explícito del usuario, 2026-09-15 --
             # screenshot de un bloque de código gigante volcado como
@@ -3520,13 +4300,11 @@ class PromptTextEdit(QTextEdit):
             # intacto para la indexación en RAG (_on_file_dropped_for_
             # indexing), que no depende de este campo de texto.
             self.text_file_attached.emit(str(file_path))
-            self.file_dropped.emit(str(file_path))
+            if suffix in SUPPORTED_DROP_EXTENSIONS:
+                self.file_dropped.emit(str(file_path))
             inserted = True
 
-        if inserted:
-            event.acceptProposedAction()
-        else:
-            event.ignore()
+        event.acceptProposedAction()   # 5-dic: aceptado siempre (lo que no se pudo adjuntar ya se aviso)
 
 
 class SmartChatScrollArea(ChatDropArea):
@@ -3568,6 +4346,8 @@ class SmartChatScrollArea(ChatDropArea):
             self.pinned_state_changed.emit(True)
 
     def wheelEvent(self, event) -> None:
+        if _ctrl_wheel_zoom(self, event):
+            return
         super().wheelEvent(event)
         self._update_pinned_state()
 
@@ -3819,6 +4599,457 @@ class _CancelToken:
         return bool(self._check_fn())
 
 
+def rounded_pixmap(pix: "QPixmap", radius: int, size: Optional[Tuple[int, int]] = None,
+                   crop_square: bool = False) -> "QPixmap":
+    """Devuelve `pix` con las esquinas suavemente redondeadas (recorte real
+    con QPainter: el `border-radius` de una hoja de estilos NO recorta un
+    pixmap dentro de un QLabel). `size` reescala; `crop_square` recorta al
+    centro para miniaturas cuadradas."""
+    if pix is None or pix.isNull():
+        return pix
+    if size is not None:
+        w, h = size
+        mode = (Qt.AspectRatioMode.KeepAspectRatioByExpanding if crop_square
+                else Qt.AspectRatioMode.KeepAspectRatio)
+        pix = pix.scaled(w, h, mode, Qt.TransformationMode.SmoothTransformation)
+        if crop_square:
+            x = max(0, (pix.width() - w) // 2)
+            y = max(0, (pix.height() - h) // 2)
+            pix = pix.copy(x, y, w, h)
+    out = QPixmap(pix.size())
+    out.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(out)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+    path = QPainterPath()
+    path.addRoundedRect(0.0, 0.0, float(pix.width()), float(pix.height()),
+                        float(radius), float(radius))
+    painter.setClipPath(path)
+    painter.drawPixmap(0, 0, pix)
+    painter.end()
+    return out
+
+
+def fade_in_widget(widget: QWidget, duration: int = 220) -> None:
+    """Aparición suave (opacidad 0 -> 1). Quita el efecto al terminar para
+    no dejar renderizado fuera de pantalla en el widget."""
+    try:
+        effect = QGraphicsOpacityEffect(widget)
+        effect.setOpacity(0.0)
+        widget.setGraphicsEffect(effect)
+        anim = QPropertyAnimation(effect, b"opacity", widget)
+        anim.setDuration(duration)
+        anim.setStartValue(0.0)
+        anim.setEndValue(1.0)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+        def _done() -> None:
+            try:
+                widget.setGraphicsEffect(None)
+            except Exception:
+                pass
+
+        anim.finished.connect(_done)
+        widget._fade_anim = anim  # evita que el recolector la destruya
+        anim.start()
+    except Exception:
+        pass
+
+
+def appear_bubble(bubble: QWidget, rise: int = 22, duration: int = 320) -> None:
+    """Aparición de un mensaje (tuyo a la derecha o de SovNode a la izquierda):
+    sube unos píxeles hasta su lugar mientras se vuelve visible.
+    Por defecto NO anima: el efecto de opacidad redibuja la burbuja entera en cada cuadro y la animacion de margenes
+    recalcula todo el chat; ambos son sospechosos de los tirones al enviar. SOVNODE_BUBBLE_ANIM=1 los vuelve."""
+    _mode = os.environ.get("SOVNODE_BUBBLE_ANIM", "pop").strip().lower()
+    if _mode in ("0", "off", "no"):
+        return
+    # Modo por defecto "fade": solo aparicion suave (200 ms), barata si la burbuja es corta.
+    # Se omite al cargar historial (varias burbujas seguidas) o si el texto ya es largo.
+    _now = time.time()
+    _last = getattr(appear_bubble, "_last_ts", 0.0)
+    appear_bubble._last_ts = _now
+    if _mode in ("fade", "pop"):
+        if (_now - _last) < 0.15 or len(str(getattr(bubble, "_content", "") or "")) > 600:
+            return
+        if _mode == "fade":
+            fade_in_widget(bubble, 200)
+            return
+        rise, duration = 14, 240  # "pop": sube un poco mientras aparece
+    fade_in_widget(bubble, duration)
+    try:
+        lay = bubble.layout()
+        if lay is None:
+            return
+        m = lay.contentsMargins()
+        top, left, right, bottom = m.top(), m.left(), m.right(), m.bottom()
+        anim = QVariantAnimation(bubble)
+        anim.setStartValue(top + rise)
+        anim.setEndValue(top)
+        anim.setDuration(duration)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        anim.valueChanged.connect(lambda v: lay.setContentsMargins(left, int(v), right, bottom))
+        bubble._rise_anim = anim
+        anim.start()
+    except Exception:
+        pass
+
+
+def _win_sys_stats() -> Optional[Dict[str, float]]:
+    """RAM y procesador de TODO el PC (no solo de SovNode), solo con la biblioteca estandar. None si no es Windows."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _MEM(ctypes.Structure):
+            _fields_ = [("dwLength", wintypes.DWORD), ("dwMemoryLoad", wintypes.DWORD),
+                        ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("sullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+        class _FT(ctypes.Structure):
+            _fields_ = [("lo", wintypes.DWORD), ("hi", wintypes.DWORD)]
+
+        m = _MEM()
+        m.dwLength = ctypes.sizeof(_MEM)
+        ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
+        idle, ker, usr = _FT(), _FT(), _FT()
+        ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(ker), ctypes.byref(usr))
+        v = lambda f: (f.hi << 32) | f.lo
+        return {"ram_pct": float(m.dwMemoryLoad), "ram_libre_mb": m.ullAvailPhys / 1048576.0,
+                "idle": float(v(idle)), "total": float(v(ker) + v(usr))}
+    except Exception:
+        return None
+
+
+def _top_ram_processes(n: int = 6) -> List[Any]:
+    """Los programas que mas RAM usan ahora (suma por nombre), con `tasklist` (incluido en Windows). [] si falla."""
+    try:
+        import csv
+        import io
+        import subprocess
+        out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True, timeout=6,
+                             creationflags=0x08000000).stdout
+        tot: Dict[str, float] = {}
+        for row in csv.reader(io.StringIO(out)):
+            if len(row) >= 5:
+                kb = float(re.sub(r"[^0-9]", "", row[4]) or 0)
+                tot[row[0]] = tot.get(row[0], 0.0) + kb / 1024.0
+        return [[k, int(v)] for k, v in sorted(tot.items(), key=lambda kv: -kv[1])[:n]]
+    except Exception:
+        return []
+
+
+class UiLagWatchdog:
+    """Detector de congelamientos con DIAGNOSTICO automatico.
+
+    Un QTimer del hilo de la interfaz marca un "latido" cada 50 ms; un hilo aparte revisa que llegue. Si pasan mas de
+    LIMITE_MS sin latido, anota en logs/ui_lag.log (legible) y logs/ui_lag.jsonl (para analizar_lag.py):
+      - cuanto duro, que estaba haciendo la app (enviando, chat grande, terminal abierto) y las ultimas lineas del log;
+      - que hacia CADA hilo (la interfaz y los de fondo), si estaba trabajando o esperando, y en que archivo:linea;
+      - cuanto procesador uso SovNode durante el congelamiento;
+      - los eventos de Qt que tardaron (dibujo, diseño, estilos): cual y de que widget;
+      - un DIAGNOSTICO en palabras simples con la causa mas probable.
+    SOVNODE_LAG_LOG=0 lo apaga."""
+
+    LIMITE_MS = 200
+    SLOW_EVENT_MS = 120
+    recent_logs: "collections.deque" = collections.deque(maxlen=8)
+    slow_events: "collections.deque" = collections.deque(maxlen=60)
+    _ESPERA = {"wait", "sleep", "recv", "recv_into", "select", "poll", "acquire", "get", "join", "read", "readline",
+               "accept", "_wait_for_tstate_lock", "communicate", "_communicate", "_worker", "run_forever"}
+
+    def __init__(self, parent: QWidget) -> None:
+        self._win = parent
+        self._last = time.monotonic()
+        self._main_id = threading.main_thread().ident
+        self._ctx: Dict[str, Any] = {}
+        self._beats = 0
+        self._root = os.path.normcase(_PROJECT_ROOT if "_PROJECT_ROOT" in globals() else os.getcwd())
+        self._timer = QTimer(parent)
+        self._timer.setInterval(50)
+        self._timer.timeout.connect(self._beat)
+        self._timer.start()
+        base = os.path.join(_PROJECT_ROOT if "_PROJECT_ROOT" in globals() else os.getcwd(), "logs")
+        self._path = os.path.join(base, "ui_lag.log")
+        self._jpath = os.path.join(base, "ui_lag.jsonl")
+        with contextlib.suppress(Exception):
+            os.makedirs(base, exist_ok=True)
+            if os.path.getsize(self._path) > 5_000_000:
+                os.replace(self._path, self._path + ".old")
+        threading.Thread(target=self._watch, name="UiLagWatchdog", daemon=True).start()
+
+    # ---- hilo de la interfaz: latido + foto del estado (barata, 1 vez por segundo) ----
+    def _beat(self) -> None:
+        self._last = time.monotonic()
+        self._beats += 1
+        if self._beats % 20:
+            return
+        try:
+            w = self._win
+            self._ctx = {
+                "procesando_turno": bool(getattr(w, "_is_processing_turn", False)),
+                "segundos_del_turno": getattr(w, "_elapsed_seconds", None),
+                "burbujas_en_chat": len(getattr(w, "_bubble_widgets", []) or []),
+                "terminal_visible": bool(w.terminal_panel.isVisible()) if hasattr(w, "terminal_panel") else None,
+                "ventana_minimizada": bool(w.isMinimized()),
+            }
+        except Exception:
+            pass
+
+    # ---- hilo vigilante ----
+    def _short(self, fn: str) -> str:
+        p = fn.replace("\\", "/").split("/")
+        return "/".join(p[-2:]) if "site-packages" in fn or "Lib" in p else p[-1]
+
+    def _sample(self, lag_ms: float) -> Dict[str, Any]:
+        import traceback
+        names = {t.ident: t.name for t in threading.enumerate()}
+        threads = []
+        for tid, fr in sys._current_frames().items():
+            if tid == threading.get_ident():
+                continue
+            st = traceback.extract_stack(fr)
+            if not st:
+                continue
+            top = st[-1]
+            proj = [(os.path.basename(f.filename), f.lineno, f.name, (f.line or "").strip()[:110])
+                    for f in st if os.path.normcase(f.filename).startswith(self._root)]
+            threads.append({
+                "hilo": "PRINCIPAL" if tid == self._main_id else names.get(tid, str(tid)),
+                "esperando": top.name in self._ESPERA,
+                "ultimo": "%s:%d %s" % (self._short(top.filename), top.lineno, top.name),
+                "proyecto": proj[-6:],
+            })
+        return {"ms": int(lag_ms), "hilos": threads}
+
+    def _diagnose(self, samples: List[Dict[str, Any]], cpu: Optional[float], slow: List[Dict[str, Any]], ctx: Dict[str, Any]):
+        cat, txt = self._diagnose_core(samples, cpu, slow, ctx)
+        sysi = ctx.get("_sistema") or {}
+        extra = []
+        if sysi.get("ram_pct", 0) >= 90:
+            extra.append("RAM del PC casi llena (%d%%, libres %d MB): Windows usa el disco como memoria y TODO se vuelve lento." % (
+                sysi["ram_pct"], sysi.get("ram_libre_mb", 0)))
+        if sysi.get("cpu_pct", 0) >= 85:
+            extra.append("El procesador de TODO el PC estaba al %d%% (otros programas, p.ej. Ollama, compiten con SovNode)." % sysi["cpu_pct"])
+        return cat, txt + ((" FACTOR DEL SISTEMA: " + " ".join(extra)) if extra else "")
+
+    def _diagnose_core(self, samples: List[Dict[str, Any]], cpu: Optional[float], slow: List[Dict[str, Any]], ctx: Dict[str, Any]):
+        skip = ("<module>", "main", "notify")
+        # 1) la interfaz ejecutando codigo de SovNode
+        for s in samples:
+            for t in s["hilos"]:
+                if t["hilo"] == "PRINCIPAL":
+                    mp = [f for f in t["proyecto"] if f[2] not in skip and f[2] != "notify"]
+                    if mp:
+                        f = mp[-1]
+                        return ("main_codigo", "La interfaz se quedó ejecutando código de SovNode: %s (%s línea %d). "
+                                "Eso debe pasar a un hilo de fondo o hacerse más barato." % (f[2], f[0], f[1]))
+        # 2) un hilo de fondo trabajando
+        worker: Dict[str, int] = {}
+        info: Dict[str, Dict[str, Any]] = {}
+        for s in samples:
+            for t in s["hilos"]:
+                if t["hilo"] != "PRINCIPAL" and not t["esperando"] and t["hilo"] != "UiLagWatchdog":
+                    worker[t["hilo"]] = worker.get(t["hilo"], 0) + 1
+                    info[t["hilo"]] = t
+        if worker:
+            name = max(worker, key=lambda k: worker[k])
+            t = info[name]
+            where = ("%s (%s línea %d)" % (t["proyecto"][-1][2], t["proyecto"][-1][0], t["proyecto"][-1][1])
+                     if t["proyecto"] else t["ultimo"])
+            extra = (" El proceso usó %.1f núcleos." % cpu) if cpu is not None else ""
+            return ("hilo_trabajando", "La interfaz estaba libre pero el hilo '%s' trabajaba en %s y la dejó sin turno "
+                    "(bloqueo del intérprete / procesador).%s" % (name, where, extra))
+        # 3) Qt tardando en un evento
+        if slow:
+            e = max(slow, key=lambda x: x["ms"])
+            return ("qt_evento", "Qt tardó %d ms procesando un evento «%s» de %s «%s» (dibujo, diseño o estilos de muchos "
+                    "widgets). Chat: %s burbujas." % (e["ms"], e["evento"], e["clase"], e["nombre"], ctx.get("burbujas_en_chat")))
+        # 4) mucho procesador sin pista
+        if cpu is not None and cpu >= 0.7:
+            return ("nativo", "El proceso gastó %.1f núcleos sin código de SovNode visible: una librería nativa "
+                    "(embeddings, regex enorme, dibujo) acaparó el intérprete." % cpu)
+        return ("externo", "Casi sin uso de procesador: la interfaz esperaba algo externo (disco, red, otro programa o "
+                "el sistema operativo).")
+
+    def _write(self, rec: Dict[str, Any]) -> None:
+        L = []
+        L.append("═" * 70)
+        L.append("[%s] CONGELAMIENTO de %.1f s   (%s)" % (rec["hora"], rec["ms"] / 1000.0, rec["categoria"]))
+        c = rec["estado"]
+        L.append("Estado        : %s | chat %s burbujas | terminal %s%s" % (
+            ("respondiendo un turno (%ss)" % c.get("segundos_del_turno")) if c.get("procesando_turno") else "sin turno en curso",
+            c.get("burbujas_en_chat"), "abierto" if c.get("terminal_visible") else "cerrado",
+            " | ventana minimizada" if c.get("ventana_minimizada") else ""))
+        L.append("DIAGNÓSTICO   : " + rec["diagnostico"])
+        if rec["cpu_nucleos"] is not None:
+            L.append("Procesador    : SovNode usó %.1f núcleo(s) mientras estaba congelado" % rec["cpu_nucleos"])
+        sy = c.get("_sistema")
+        if sy:
+            L.append("PC completo   : RAM %d%% usada (%d MB libres)%s" % (
+                sy["ram_pct"], sy["ram_libre_mb"], (" | procesador total %s%%" % sy["cpu_pct"]) if "cpu_pct" in sy else ""))
+        if rec.get("top_ram"):
+            L.append("Quién usa la RAM: " + ", ".join("%s %d MB" % (n, mb) for n, mb in rec["top_ram"]))
+        if rec["eventos_qt"]:
+            L.append("Eventos de Qt lentos:")
+            for e in sorted(rec["eventos_qt"], key=lambda x: -x["ms"])[:5]:
+                L.append("   %5d ms  %s → %s «%s»  (anidado nivel %d)" % (e["ms"], e["evento"], e["clase"], e["nombre"], e["nivel"]))
+        if rec["antes"]:
+            L.append("Justo antes (log de SovNode):")
+            L += ["   " + x for x in rec["antes"]]
+        for i, s in enumerate(rec["muestras"][:4]):
+            L.append("Hilos a los %d ms:" % s["ms"])
+            for t in s["hilos"]:
+                if t["hilo"] == "UiLagWatchdog":
+                    continue
+                _solo_qt = t["hilo"] == "PRINCIPAL" and all(f[2] in ("<module>", "main") for f in t["proyecto"])
+                _estado = "dentro de Qt" if _solo_qt else ("esperando" if t["esperando"] else "TRABAJANDO")
+                L.append("   • %-18s %-12s %s" % (t["hilo"][:18], _estado, t["ultimo"]))
+                for f in t["proyecto"][-4:]:
+                    L.append("        %s:%d %s   %s" % (f[0], f[1], f[2], f[3]))
+        L.append("")
+        with contextlib.suppress(Exception):
+            with open(self._path, "a", encoding="utf-8") as f:
+                f.write("\n".join(L) + "\n")
+        with contextlib.suppress(Exception):
+            with open(self._jpath, "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    def _watch(self) -> None:
+        fz: Optional[Dict[str, Any]] = None
+        while True:
+            time.sleep(0.05)
+            now = time.monotonic()
+            lag = (now - self._last) * 1000.0
+            if lag > self.LIMITE_MS:
+                if fz is None:
+                    fz = {"t0": self._last, "wall0": now, "cpu0": time.process_time(), "peak": lag, "samples": [],
+                          "sys0": _win_sys_stats(),
+                          "last_sample": -9999.0, "ctx": dict(self._ctx), "antes": list(self.recent_logs)}
+                fz["peak"] = max(fz["peak"], lag)
+                if lag - fz["last_sample"] >= 1000 and len(fz["samples"]) < 10:
+                    fz["last_sample"] = lag
+                    with contextlib.suppress(Exception):
+                        fz["samples"].append(self._sample(lag))
+            elif fz is not None:
+                with contextlib.suppress(Exception):
+                    dur = now - fz["wall0"]
+                    cpu = ((time.process_time() - fz["cpu0"]) / dur) if dur > 0.4 else None
+                    slow = [dict(e) for e in list(self.slow_events) if e["fin"] >= fz["t0"]]
+                    s1, s0 = _win_sys_stats(), fz.get("sys0")
+                    if s1:
+                        fz["ctx"]["_sistema"] = {"ram_pct": s1["ram_pct"], "ram_libre_mb": s1["ram_libre_mb"]}
+                        if s0 and s1["total"] > s0["total"]:
+                            fz["ctx"]["_sistema"]["cpu_pct"] = round(100.0 * (1.0 - (s1["idle"] - s0["idle"]) / (s1["total"] - s0["total"])), 1)
+                    top_ram = []
+                    if s1 and s1["ram_pct"] >= 88 and time.monotonic() - getattr(self, "_last_top", -999) > 20:
+                        self._last_top = time.monotonic()
+                        top_ram = _top_ram_processes()
+                    cat, diag = self._diagnose(fz["samples"], cpu, slow, fz["ctx"])
+                    self._write({
+                        "hora": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "ms": int(fz["peak"]), "categoria": cat,
+                        "diagnostico": diag, "cpu_nucleos": None if cpu is None else round(cpu, 2), "estado": fz["ctx"],
+                        "eventos_qt": slow, "antes": fz["antes"], "muestras": fz["samples"], "top_ram": top_ram,
+                    })
+                fz = None
+
+
+class _SovApp(QApplication):
+    """QApplication que mide cuanto tarda cada evento en el hilo de la interfaz (solo anota los lentos) para que el
+    detector de congelamientos pueda decir QUE evento y de QUE widget. SOVNODE_LAG_NOTIFY=0 lo apaga."""
+    _depth = 0
+    _on = os.environ.get("SOVNODE_LAG_NOTIFY", "1") != "0"
+
+    def notify(self, obj, ev):
+        if not _SovApp._on or threading.get_ident() != threading.main_thread().ident:
+            return super().notify(obj, ev)
+        t0 = time.perf_counter()
+        _SovApp._depth += 1
+        try:
+            return super().notify(obj, ev)
+        finally:
+            _SovApp._depth -= 1
+            ms = (time.perf_counter() - t0) * 1000.0
+            if ms >= UiLagWatchdog.SLOW_EVENT_MS:
+                try:
+                    try:
+                        tn = ev.type().name
+                    except Exception:
+                        tn = str(int(ev.type()))
+                    UiLagWatchdog.slow_events.append({
+                        "fin": time.monotonic(), "ms": int(ms), "evento": tn, "clase": obj.__class__.__name__,
+                        "nombre": (obj.objectName() if hasattr(obj, "objectName") else "")[:40], "nivel": _SovApp._depth})
+                except Exception:
+                    pass
+
+
+class AttachmentChip(QFrame):
+    """Tarjeta de un adjunto en la bandeja sobre la caja de texto: miniatura
+    redondeada (imagen) o insignia de extensión (archivo), nombre y ✕.
+    Aparece con fundido y se va con fundido + colapso de ancho."""
+
+    remove_requested = pyqtSignal(object)
+
+    def __init__(self, kind: str, name: str, pixmap: Optional["QPixmap"] = None,
+                 badge: str = "", parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.kind = kind
+        self.setObjectName("attachmentPreviewCard")
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(8, 6, 8, 6)
+        lay.setSpacing(8)
+        if kind == "image" and pixmap is not None and not pixmap.isNull():
+            thumb = QLabel()
+            thumb.setFixedSize(40, 40)
+            thumb.setPixmap(rounded_pixmap(pixmap, 8, (40, 40), crop_square=True))
+            lay.addWidget(thumb)
+        else:
+            pill = QLabel(badge or "TXT")
+            pill.setFixedSize(40, 24)
+            pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            pill.setStyleSheet(
+                f"font-size: 10px; font-weight: bold; color: {_ACTIVE_THEME['bg']}; "
+                f"background-color: {_ACTIVE_THEME['accent']}; "
+                "border-radius: 6px; padding: 2px 4px;"
+            )
+            lay.addWidget(pill)
+        label = QLabel(name if len(name) <= 22 else name[:19] + "...")
+        label.setToolTip(name)
+        label.setStyleSheet(f"font-size: 11px; color: {_ACTIVE_THEME['secondary']};")
+        lay.addWidget(label)
+        self._btn = QPushButton("\u2715")
+        self._btn.setFixedSize(22, 22)
+        self._btn.setObjectName("secondaryButton")
+        self._btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn.clicked.connect(lambda: self.remove_requested.emit(self))
+        lay.addWidget(self._btn)
+        self._removing = False
+
+    def animate_in(self) -> None:
+        fade_in_widget(self, 220)
+
+    def animate_out(self, on_done) -> None:
+        if self._removing:
+            return
+        self._removing = True
+        try:
+            effect = QGraphicsOpacityEffect(self)
+            effect.setOpacity(1.0)
+            self.setGraphicsEffect(effect)
+            fade = QPropertyAnimation(effect, b"opacity", self)
+            fade.setDuration(160)
+            fade.setStartValue(1.0)
+            fade.setEndValue(0.0)
+            fade.setEasingCurve(QEasingCurve.Type.InCubic)
+            fade.finished.connect(on_done)
+            self._out_anim = fade
+            fade.start()
+        except Exception:
+            on_done()
+
+
 class StreamTurnWorker(QThread):
     """
     Puente delgado entre la UI de Qt y `Orchestrator.run_turn()`.
@@ -3864,8 +5095,10 @@ class StreamTurnWorker(QThread):
         force_web_search: bool = False,
         lang: str = "Español",
         image_path: Optional[str] = None,
+        image_paths: Optional[List[str]] = None,
     ) -> None:
         super().__init__()
+        self._image_paths = list(image_paths) if image_paths else None
         self._orchestrator = orchestrator
         self._prompt = prompt
         self._force_web_search = force_web_search
@@ -3902,6 +5135,12 @@ class StreamTurnWorker(QThread):
         contener un `yield` propio.
         """
         cancel_flag = _CancelToken(self._cancelled)
+        # pasos EN VIVO: el orquestador manda cada linea de log directo a esta senal (es segura entre hilos)
+        if os.environ.get("SOVNODE_LOG_VIVO", "1") != "0":
+            try:
+                self._orchestrator._live_log_sink = lambda _m: self.log_message.emit(str(_m))
+            except Exception:
+                pass
 
         def web_search_fn(
             query: str,
@@ -3911,12 +5150,13 @@ class StreamTurnWorker(QThread):
             return fetch_rich_web_search(query, lang=lang, log_cb=log_cb)
 
         try:
-            for event in self._orchestrator.run_turn(
+            for event in self._orchestrator.run_turn_small(
                 self._prompt,
                 force_web_search=self._force_web_search,
                 web_search_fn=web_search_fn,
                 cancel_flag=cancel_flag,
                 image_path=self._image_path,
+                image_paths=self._image_paths,
             ):
                 if event.type == EventType.INTENT:
                     icon, message = event.payload
@@ -3977,6 +5217,11 @@ class StreamTurnWorker(QThread):
 
         except Exception as exc:
             self.completed.emit(None, str(exc))
+        finally:
+            try:
+                self._orchestrator._live_log_sink = None
+            except Exception:
+                pass
             
 class HealthCheckWorker(QThread):
     completed = pyqtSignal(bool)
@@ -3994,6 +5239,113 @@ class HealthCheckWorker(QThread):
             self.completed.emit(response.status_code == 200)
         except Exception:
             self.completed.emit(False)
+
+
+class _AnimCombo(QComboBox):
+    """QComboBox con lista redondeada y animacion de apertura (fade + deslizar) y cierre (fade)."""
+
+    def __init__(self, *a, **k) -> None:
+        super().__init__(*a, **k)
+        self._anim = None
+        self._closing = False
+        try:
+            c = self.view().window()
+            c.setObjectName("comboPopup")
+            c.setWindowFlags(Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint | Qt.WindowType.NoDropShadowWindowHint)
+            c.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        except Exception:
+            pass
+
+    def showPopup(self) -> None:  # type: ignore[override]
+        self._closing = False
+        try:
+            self.view().setMinimumWidth(self.view().sizeHintForColumn(0) + 44)
+        except Exception:
+            pass
+        super().showPopup()
+        try:
+            c = self.view().window()
+            end = c.pos()
+            c.setWindowOpacity(0.0)
+            c.move(end.x(), end.y() - 8)
+            g = QParallelAnimationGroup(self)
+            a1 = QPropertyAnimation(c, b"windowOpacity", g)
+            a1.setDuration(160); a1.setStartValue(0.0); a1.setEndValue(1.0)
+            a1.setEasingCurve(QEasingCurve.Type.OutCubic)
+            a2 = QPropertyAnimation(c, b"pos", g)
+            a2.setDuration(160); a2.setStartValue(QPoint(end.x(), end.y() - 8)); a2.setEndValue(end)
+            a2.setEasingCurve(QEasingCurve.Type.OutCubic)
+            g.addAnimation(a1); g.addAnimation(a2)
+            self._anim = g
+            g.start()
+        except Exception:
+            pass
+
+    def hidePopup(self) -> None:  # type: ignore[override]
+        try:
+            c = self.view().window()
+            if self._closing or not c.isVisible():
+                self._closing = False
+                super().hidePopup()
+                return
+            self._closing = True
+            a = QPropertyAnimation(c, b"windowOpacity", self)
+            a.setDuration(110); a.setStartValue(c.windowOpacity()); a.setEndValue(0.0)
+            a.finished.connect(lambda: (super(_AnimCombo, self).hidePopup(), c.setWindowOpacity(1.0)))
+            self._anim = a
+            a.start()
+        except Exception:
+            super().hidePopup()
+
+
+class _ModelCombo(_AnimCombo):
+    """Selector de modelo: lista para ELEGIR (no se escribe). Imita la API del QLineEdit que reemplaza."""
+
+    editingFinished = pyqtSignal()
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setEditable(False)
+        self.activated.connect(lambda _i: self.editingFinished.emit())
+
+    def wheelEvent(self, event) -> None:  # type: ignore[override]
+        if self.view().isVisible():
+            super().wheelEvent(event)
+        else:
+            event.ignore()
+
+    def text(self) -> str:
+        return self.currentText()
+
+    def setText(self, value: str) -> None:
+        value = value or ""
+        if not value:
+            return
+        idx = self.findText(value)
+        if idx < 0:
+            self.addItem(value)
+            idx = self.count() - 1
+        self.setCurrentIndex(idx)
+
+    def setEditText(self, value: str) -> None:
+        self.setText(value)
+
+    def setPlaceholderText(self, value: str) -> None:  # type: ignore[override]
+        pass
+
+
+class ModelListWorker(QThread):
+    """Pide en segundo plano la lista REAL de modelos del proveedor (ver cloud_models.py)."""
+
+    loaded = pyqtSignal(str, list)
+
+    def __init__(self, provider: str, api_key: str) -> None:
+        super().__init__()
+        self._provider = provider
+        self._api_key = api_key
+
+    def run(self) -> None:
+        self.loaded.emit(self._provider, cloud_models.fetch_model_ids(self._provider, self._api_key))
 
 
 class CloudKeyCheckWorker(QThread):
@@ -4423,7 +5775,8 @@ class CollapsibleSection(QWidget):
         self.content_layout = QVBoxLayout(self.content)
         self.content_layout.setContentsMargins(0, 0, 0, 0)
         self.content_layout.setSpacing(10)
-        self.content.setVisible(expanded)
+        if not expanded:
+            self.content.setVisible(False)      # (setVisible(True) sin padre abre una ventana suelta)
 
         layout.addWidget(self.toggle_button)
         layout.addWidget(self.content)
@@ -4575,6 +5928,16 @@ class TraceWidget(QWidget):
         )
 
 
+def _flash_copiado(btn, normal_kind: str = "clipboard", normal_color: str = "", size: int = 15) -> None:
+    """Pone un ganchito verde en el boton de copiar ~1.4 s y luego vuelve al icono normal (30-nov)."""
+    try:
+        col = normal_color or _ACTIVE_THEME["secondary"]
+        btn.setIcon(icons.icon("check", "#4ADE80", size))
+        QTimer.singleShot(1400, lambda: btn.setIcon(icons.icon(normal_kind, col, size)))
+    except Exception:
+        pass
+
+
 class _AutoHeightTextEdit(QTextEdit):
     """
     QTextEdit que ajusta su alto real al contenido en vez de un rango
@@ -4602,15 +5965,50 @@ class _AutoHeightTextEdit(QTextEdit):
         self._max_height = max_height
         self.setMinimumHeight(min_height)
         self.setMaximumHeight(max_height)
+        # 30-nov: en el marco de codigo la rueda NO se queda en el cuadro: sube al chat (el marco ya muestra todo el codigo).
+        self.pass_wheel_to_parent = False
+        try:   # al crecer el documento (streaming) el alto se ajusta de inmediato, sin esperar a un resize
+            self.document().documentLayout().documentSizeChanged.connect(lambda _s: self._fit_height())
+        except Exception:
+            pass
 
-    def resizeEvent(self, event) -> None:
-        super().resizeEvent(event)
+    def _fit_height(self) -> None:
         doc_height = self.document().size().height()
         new_height = max(
-            self._min_height, min(self._max_height, int(doc_height) + 12)
+            self._min_height, min(self._max_height, int(doc_height) + 20)
         )
         if new_height != self.height():
             self.setFixedHeight(new_height)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._fit_height()
+
+    def wheelEvent(self, event) -> None:
+        if self.pass_wheel_to_parent:
+            # rueda vertical -> la recibe el chat; solo el desplazamiento horizontal (shift/trackpad) se queda en el codigo
+            if event.angleDelta().x() != 0 or bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
+                super().wheelEvent(event)
+            else:
+                event.ignore()
+            return
+        super().wheelEvent(event)
+
+
+class _DiffHighlighter(QSyntaxHighlighter):
+    """Colorea un diff: líneas agregadas en verde, quitadas en rojo."""
+
+    def highlightBlock(self, text: str) -> None:
+        fmt = QTextCharFormat()
+        if text.startswith("+"):
+            fmt.setForeground(QColor("#4ADE80"))
+            fmt.setBackground(QColor(74, 222, 128, 28))
+        elif text.startswith("-"):
+            fmt.setForeground(QColor("#F87171"))
+            fmt.setBackground(QColor(248, 113, 113, 28))
+        else:
+            return
+        self.setFormat(0, len(text), fmt)
 
 
 class CodeBlockWidget(QFrame):
@@ -4620,6 +6018,7 @@ class CodeBlockWidget(QFrame):
         language: str = "",
         lang: str = "Español",
         parent: Optional[QWidget] = None,
+        streaming: bool = False,
     ) -> None:
         super().__init__(parent)
         self._code = code
@@ -4648,26 +6047,34 @@ class CodeBlockWidget(QFrame):
             "border-radius: 4px; padding: 2px 8px;"
         )
 
-        copy_button = QPushButton(
-            icons.icon("clipboard", _ACTIVE_THEME["secondary"], 13), tr["btn_copy_code"]
-        )
+        # Pedido 2026-11-29: solo iconos, en la esquina derecha del marco.
+        copy_button = QPushButton(icons.icon("clipboard", _ACTIVE_THEME["secondary"], 15), "")
+        copy_button.setFixedSize(28, 28)
+        copy_button.setToolTip(tr["btn_copy_code"])
         copy_button.setObjectName("codeActionButton")
+        self._copy_button = copy_button
         copy_button.clicked.connect(self.copy_code)
 
-        save_button = QPushButton(
-            icons.icon("save", _ACTIVE_THEME["secondary"], 13), tr["btn_save_code"]
-        )
+        save_button = QPushButton(icons.icon("save", _ACTIVE_THEME["secondary"], 15), "")
+        save_button.setFixedSize(28, 28)
+        save_button.setToolTip(tr["btn_save_code"])
         save_button.setObjectName("codeActionButton")
         save_button.clicked.connect(self.save_code)
 
-        toolbar.addWidget(language_label)
+        # Pedido 2026-11-29: marco limpio, sin etiqueta de lenguaje arriba.
+        language_label.setVisible(False)
         toolbar.addStretch()
         toolbar.addWidget(copy_button)
         toolbar.addWidget(save_button)
 
-        self.code_view = _AutoHeightTextEdit(72, 280)
+        # Pedido 2026-11-29: el marco crece con el codigo (antes se quedaba en 280 px con scroll interno).
+        self.code_view = _AutoHeightTextEdit(36, 1_000_000)
+        self.code_view.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.code_view.pass_wheel_to_parent = True
         self.code_view.setReadOnly(True)
         self.code_view.setPlainText(code)
+        if self._language.lower() in ("diff", "patch"):
+            self._diff_hl = _DiffHighlighter(self.code_view.document())
         self.code_view.setStyleSheet(
             "font-family: Consolas, 'Courier New', monospace; "
             f"font-size: 12px; border-radius: 8px; padding: 8px; "
@@ -4680,10 +6087,9 @@ class CodeBlockWidget(QFrame):
 
     def copy_code(self) -> None:
         tr = I18N.get(self._lang, I18N["Español"])
+        # Copia en silencio: sin cuadro de aviso.
         QApplication.clipboard().setText(self._code)
-        QMessageBox.information(
-            self, tr["code_copied_title"], tr["code_copied_msg"]
-        )
+        _flash_copiado(getattr(self, "_copy_button", None) or QPushButton(), "clipboard", "", 15)
 
     def save_code(self) -> None:
         tr = I18N.get(self._lang, I18N["Español"])
@@ -4719,6 +6125,48 @@ class CodeBlockWidget(QFrame):
                 tr["file_save_error_title"],
                 tr["file_save_error_msg"].format(exc),
             )
+
+
+_WS_ROOT_FN = None  # la ventana principal lo fija: devuelve la carpeta raiz del workspace
+
+
+def _leer_archivo_escrito(result_text: str, tope: int = 60000):
+    """(nombre, texto) del archivo que acaba de escribir write_file, leido del workspace.
+    Solo dentro de la raiz del workspace; None si no se puede."""
+    try:
+        m = re.search(r"en '([^']+)'", result_text or "")
+        if not m or _WS_ROOT_FN is None:
+            return None
+        root = Path(_WS_ROOT_FN()).resolve()
+        f = (root / m.group(1)).resolve()
+        if root not in f.parents or not f.is_file() or f.stat().st_size > tope:
+            return None
+        return m.group(1), f.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return None
+
+
+def _alpha_color(hex_color: str, a: float) -> str:
+    """'#RRGGBB' -> 'rgba(r, g, b, a)' para fondos suaves (Qt acepta rgba en las hojas de estilo)."""
+    try:
+        h = str(hex_color).lstrip("#")
+        r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+        return "rgba(%d, %d, %d, %.3f)" % (r, g, b, a)
+    except Exception:
+        return "rgba(255, 255, 255, %.3f)" % a
+
+
+def _tam_legible(n: int, es: bool = True) -> str:
+    if n < 1024:
+        return "%d B" % n
+    kb = n / 1024.0
+    txt = ("%.1f KB" % kb) if kb < 1024 else ("%.1f MB" % (kb / 1024.0))
+    return txt.replace(".", ",") if es else txt
+
+
+# color de la ficha segun el tipo de archivo (como la etiqueta de tipo de las tarjetas de archivo de Claude)
+_EXT_COLOR = {"HTML": "#E8834A", "HTM": "#E8834A", "CSS": "#7C8CF8", "JS": "#E5C04B", "TS": "#4F9BE8", "PY": "#4F9BE8",
+              "JSON": "#4CC38A", "MD": "#A8A8A8", "TXT": "#A8A8A8", "CSV": "#4CC38A", "SVG": "#E8834A", "LUA": "#7C8CF8"}
 
 
 class ToolResultCard(QFrame):
@@ -4811,47 +6259,194 @@ class ToolResultCard(QFrame):
         label = self._LABELS.get(self._lang, {}).get(
             tool_tag, tool_tag.replace("_", " ").capitalize()
         )
+        if tool_tag == "write_file" and "reescrito exitosamente" in result_text:
+            label = "Editar archivo" if self._lang == "Español" else "Edit file"
+
+        # Rediseno 2026-12-01 (pedido: "como lo hace Claude"): tarjeta con ficha de tipo a la izquierda, nombre y detalle,
+        # y acciones a la derecha. SIN franja de color a la izquierda: fondo suave; si fallo, fondo rojizo. Igual para TODAS
+        # las herramientas (crear/editar/leer archivo, listar carpeta, ejecutar comando, herramientas dinamicas).
+        th = _ACTIVE_THEME
+        es = self._lang == "Español"
+        archivo = None
+        _m = re.search(r"'([^'\n]{1,240})'", result_text or "")
+        if _m and re.search(r"\.[A-Za-z0-9]{1,6}$", _m.group(1)):
+            archivo = _m.group(1)
+        self._ruta = None
+        if archivo and _WS_ROOT_FN is not None:
+            try:
+                _root = Path(_WS_ROOT_FN()).resolve()
+                _f = (_root / archivo).resolve()
+                if _root in _f.parents and _f.is_file():
+                    self._ruta = _f
+            except Exception:
+                self._ruta = None
+        ext = os.path.splitext(archivo)[1].lstrip(".").upper()[:4] if archivo else ""
+
+        if is_failed:
+            verbo = "No se pudo completar" if es else "Could not complete"
+        elif tool_tag == "write_file":
+            verbo = (("Archivo editado" if es else "File edited") if "reescrito" in result_text
+                     else ("Archivo creado" if es else "File created"))
+        elif tool_tag == "read_file":
+            verbo = "Archivo leído" if es else "File read"
+        else:
+            verbo = label
+        partes = [verbo]
+        if ext and not is_failed:
+            partes.append(ext)
+        _mb = re.search(r"\((\d+) bytes\)", result_text or "")
+        _nb = int(_mb.group(1)) if _mb else None
+        if _nb is None and self._ruta is not None:
+            try:
+                _nb = self._ruta.stat().st_size
+            except Exception:
+                _nb = None
+        if _nb is not None and not is_failed:
+            partes.append(_tam_legible(_nb, es))
+        if tool_tag == "list_dir" and not is_failed and not archivo:
+            _n = len([l for l in (result_text or "").splitlines() if l.strip()])
+            detalle_fijo = ("%d elementos" if es else "%d items") % _n
+        else:
+            detalle_fijo = None
+        titulo = os.path.basename(archivo) if archivo else label
+        detalle = " · ".join(partes) if (archivo or is_failed) else (result_text or "").strip().splitlines()[0][:90] if (result_text or "").strip() else ""
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 8, 10, 8)
-        layout.setSpacing(4)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(8)
+        fila = QHBoxLayout()
+        fila.setSpacing(12)
 
-        header = QHBoxLayout()
-        header.setSpacing(6)
+        col_t = th["danger"] if is_failed else _EXT_COLOR.get(ext, th["accent"])
+        ficha = QLabel()
+        ficha.setObjectName("toolResultTile")
+        ficha.setFixedSize(40, 40)
+        ficha.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        if ext and not is_failed:
+            ficha.setText(ext)
+            ficha.setStyleSheet("background: %s; color: %s; border-radius: 10px; font-size: 10px; font-weight: 800;"
+                                % (_alpha_color(col_t, 0.16), col_t))
+        else:
+            ficha.setPixmap(icons.icon(icon_kind, col_t, 20).pixmap(20, 20))
+            ficha.setStyleSheet("background: %s; border-radius: 10px;" % _alpha_color(col_t, 0.14))
+        fila.addWidget(ficha)
 
-        icon_label = QLabel()
-        icon_label.setPixmap(icons.icon(icon_kind, _ACTIVE_THEME[accent_key], 15).pixmap(15, 15))
-        header.addWidget(icon_label)
+        textos = QVBoxLayout()
+        textos.setSpacing(1)
+        t1 = QLabel()
+        t1.setStyleSheet("color: %s; font-size: 13px; font-weight: 600; background: transparent;" % th["text"])
+        _fm = QFontMetrics(t1.font())
+        t1.setText(_fm.elidedText(titulo, Qt.TextElideMode.ElideMiddle, 380))
+        t1.setToolTip(str(self._ruta) if self._ruta else titulo)
+        textos.addWidget(t1)
+        if detalle_fijo:
+            detalle = detalle_fijo
+        if detalle:
+            t2 = QLabel()
+            t2.setStyleSheet("color: %s; font-size: 11px; background: transparent;" % (th["danger"] if is_failed else th["secondary"]))
+            t2.setText(QFontMetrics(t2.font()).elidedText(detalle, Qt.TextElideMode.ElideRight, 420))
+            textos.addWidget(t2)
+        fila.addLayout(textos, 1)
 
-        title_label = QLabel(label)
-        title_label.setStyleSheet(
-            f"font-size: 11px; font-weight: bold; color: {_ACTIVE_THEME[accent_key]};"
-        )
-        header.addWidget(title_label)
-        header.addStretch()
-
+        # cuerpo: el texto completo del resultado (salida de un comando, lista de una carpeta, error...). En crear/editar
+        # archivo no hace falta (todo esta en la ficha); en leer archivo queda plegado; en el resto y en fallos, a la vista.
+        mostrar_cuerpo = None
+        if is_failed or tool_tag not in ("write_file", "read_file"):
+            mostrar_cuerpo = True
+        elif tool_tag == "read_file":
+            mostrar_cuerpo = False
+        if self._ruta is not None and not is_failed:
+            abrir = QPushButton("Abrir" if es else "Open")
+            abrir.setObjectName("toolResultOpen")
+            abrir.setCursor(Qt.CursorShape.PointingHandCursor)
+            abrir.setToolTip(("Abrir %s" if es else "Open %s") % self._ruta.name)
+            abrir.setStyleSheet(
+                "QPushButton#toolResultOpen { background: %s; color: %s; border: 1px solid %s; border-radius: 14px; padding: 0 16px; font-size: 12px; font-weight: 600; }"
+                "QPushButton#toolResultOpen:hover { background: %s; }" % (th["input"], th["text"], th["border"], th["user"]))
+            abrir.setFixedHeight(28)
+            abrir.clicked.connect(self._abrir_archivo)
+            fila.addWidget(abrir)
+        self._body = None
+        if mostrar_cuerpo is not None and (result_text or "").strip():
+            ver = QPushButton(("Ocultar" if mostrar_cuerpo else "Ver") if es else ("Hide" if mostrar_cuerpo else "Show"))
+            ver.setObjectName("toolResultToggle")
+            ver.setCursor(Qt.CursorShape.PointingHandCursor)
+            ver.setStyleSheet(
+                "QPushButton#toolResultToggle { background: transparent; color: %s; border: none; font-size: 12px; padding: 4px 6px; }"
+                "QPushButton#toolResultToggle:hover { color: %s; }" % (th["secondary"], th["text"]))
+            fila.addWidget(ver)
+            self._ver_btn = ver
         copy_button = QPushButton()
-        copy_button.setIcon(icons.icon("clipboard", _ACTIVE_THEME["secondary"], 13))
-        copy_button.setFixedSize(22, 22)
+        copy_button.setIcon(icons.icon("clipboard", th["secondary"], 13))
+        copy_button.setFixedSize(26, 26)
         copy_button.setObjectName("toolResultCopyButton")
-        copy_button.setToolTip("Copiar" if self._lang == "Español" else "Copy")
+        copy_button.setToolTip("Copiar" if es else "Copy")
+        self._copy_btn_res = copy_button
         copy_button.clicked.connect(self._copy_result)
-        header.addWidget(copy_button)
+        fila.addWidget(copy_button)
+        layout.addLayout(fila)
 
-        layout.addLayout(header)
+        if mostrar_cuerpo is not None and (result_text or "").strip():
+            body = _AutoHeightTextEdit(28, 160)
+            body.setReadOnly(True)
+            body.setPlainText(result_text)
+            body.setObjectName("toolResultBody")
+            body.setStyleSheet(
+                "font-family: Consolas, 'Courier New', monospace; font-size: 11px; color: %s; border: none; "
+                "border-radius: 8px; padding: 6px 8px; background: %s;" % (th["secondary"], _alpha_color("#000000", 0.18)))
+            body.setVisible(bool(mostrar_cuerpo))
+            layout.addWidget(body)
+            self._body = body
+            self._ver_btn.clicked.connect(self._alternar_cuerpo)
 
-        body = _AutoHeightTextEdit(28, 140)
-        body.setReadOnly(True)
-        body.setPlainText(result_text)
-        body.setObjectName("toolResultBody")
-        body.setStyleSheet(
-            "font-family: Consolas, 'Courier New', monospace; font-size: 11px; "
-            f"color: {_ACTIVE_THEME['secondary']}; border: none; background: transparent;"
-        )
-        layout.addWidget(body)
+        # Pedido 2026-11-29: mostrar el codigo escrito en un marco, no solo "escrito exitosamente".
+        # 30-nov: la tarjeta ya no trae el codigo (se veia raro); SOVNODE_CARD_CODIGO=1 lo vuelve a mostrar.
+        if tool_tag == "write_file" and not is_failed and os.environ.get("SOVNODE_CARD_CODIGO", "0") == "1":
+            _lec = _leer_archivo_escrito(result_text)
+            if _lec:
+                _nom, _txt = _lec
+                _ext = os.path.splitext(_nom)[1].lstrip(".").lower() or "text"
+                layout.addWidget(CodeBlockWidget(code=_txt, language=_ext, lang=self._lang))
+
+    def _abrir_archivo(self) -> None:
+        try:
+            if self._ruta is not None:
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._ruta)))
+        except Exception:
+            pass
+
+    def _alternar_cuerpo(self) -> None:
+        if self._body is None:
+            return
+        v = not self._body.isVisible()
+        self._body.setVisible(v)
+        es = self._lang == "Español"
+        self._ver_btn.setText(("Ocultar" if v else "Ver") if es else ("Hide" if v else "Show"))
 
     def _copy_result(self) -> None:
         QApplication.clipboard().setText(self._result_text)
+        _flash_copiado(getattr(self, "_copy_btn_res", None) or QPushButton(), "clipboard", "", 13)
+
+
+def _estilo_texto_chat(tb) -> None:
+    """Pone en un texto del chat el tamano (y la fuente) del zoom actual.
+    Se aplica DIRECTO al widget y al documento porque el estilo propio del widget
+    le ganaba al de la aplicacion y el texto de la IA no cambiaba con el zoom."""
+    try:
+        if tb.objectName() == "assistantText":
+            px = _UIZ.chat_px(17)
+            fam = ""
+            if os.environ.get("SOVNODE_CHAT_FONT", "serif").strip().lower() != "sans":
+                fam = ' font-family: "Source Serif 4", Georgia, "Times New Roman", serif;'
+            tb.setStyleSheet("background: transparent; border: none; color: #FFFFFF;%s font-size: %dpx;" % (fam, px))
+        else:
+            px = _UIZ.chat_px(14)
+            tb.setStyleSheet("background: transparent; border: none; color: #FFFFFF; font-size: %dpx;" % px)
+        f = tb.document().defaultFont()
+        f.setPixelSize(px)
+        tb.document().setDefaultFont(f)
+    except Exception:
+        pass
 
 
 class MessageBubble(QWidget):
@@ -4874,6 +6469,8 @@ class MessageBubble(QWidget):
         lang: str = "Español",
         parent: Optional[QWidget] = None,
         image_path: Optional[str] = None,
+        image_paths: Optional[List[str]] = None,
+        file_cards: Optional[List[Tuple[str, str, str]]] = None,
     ) -> None:
         super().__init__(parent)
 
@@ -4884,6 +6481,9 @@ class MessageBubble(QWidget):
         self._content = content
         self._is_error = is_error
         self._is_warning = is_warning and not is_error
+        self._created_at = time.time()
+        self._gen_seconds: Optional[int] = None
+        self._hover_timer: Optional[QTimer] = None
         self._card = QFrame()
         self._last_render_ts = 0.0
         self._pending_render_content: Optional[str] = None
@@ -4907,7 +6507,7 @@ class MessageBubble(QWidget):
             self._card.setObjectName("assistantCard")
 
         outer_layout = QHBoxLayout(self)
-        outer_layout.setContentsMargins(0, 10, 0, 10)
+        outer_layout.setContentsMargins(0, 6, 0, 6)
         outer_layout.setSpacing(0)
 
         card_layout = QVBoxLayout(self._card)
@@ -4923,10 +6523,14 @@ class MessageBubble(QWidget):
         if self._is_user:
             sender_icon_kind = "user"
             sender_label = QLabel(tr["msg_sender_user"])
+            if _ACTIVE_THEME.get("minimal"):
+                sender_label = None
+                sender_icon_kind = None
         elif is_error:
             sender_icon_kind = "warning"
             sender_icon_color = _ACTIVE_THEME["danger"]
             sender_label = QLabel(tr["msg_sender_error"])
+            sender_label.setStyleSheet(f"color: {_ACTIVE_THEME['danger']};")
         elif self._is_warning:
             sender_icon_kind = "wrench"
             sender_icon_color = _ACTIVE_THEME["warning"]
@@ -4947,26 +6551,82 @@ class MessageBubble(QWidget):
             card_layout.addLayout(header_row)
         self._content_start_index = 1 if sender_label is not None else 0
 
-        if self._is_user and image_path:
+        _bubble_images: List[str] = list(image_paths or [])
+        if image_path and image_path not in _bubble_images:
+            _bubble_images.insert(0, image_path)
+        self._img_holder: Optional[QWidget] = None
+        self._viewer_paths: List[str] = []
+        self._viewer = None
+        if self._is_user and _bubble_images:
             with contextlib.suppress(Exception):
-                raw_pixmap = QPixmap(image_path)
-                if not raw_pixmap.isNull():
-                    thumb_label = QLabel()
-                    scaled = raw_pixmap.scaled(
-                        220, 220,
-                        Qt.AspectRatioMode.KeepAspectRatio,
-                        Qt.TransformationMode.SmoothTransformation,
+                _holder = QWidget()
+                _holder.setStyleSheet("background: transparent;")
+                _img_row = QHBoxLayout(_holder)
+                _img_row.setContentsMargins(0, 0, 0, 0)
+                _img_row.setSpacing(8)
+                _single = len(_bubble_images) == 1
+                _tip = "Click to view and zoom" if self._lang == "English" else "Clic para ver y hacer zoom"
+                for _ip in _bubble_images:
+                    _px = IMGV.hires_rounded(_ip, 420, 420, 14) if _single \
+                        else IMGV.hires_rounded(_ip, 150, 150, 12, crop_square=True)
+                    if _px is None:
+                        continue
+                    _lbl = IMGV.ClickableImageLabel(_tip)
+                    _lbl.setPixmap(_px)
+                    _n = len(self._viewer_paths)
+                    self._viewer_paths.append(_ip)
+                    _lbl.clicked.connect(lambda n=_n: self._open_image_viewer(n))
+                    _img_row.addWidget(_lbl)
+                if self._viewer_paths:
+                    self._img_holder = _holder
+
+        if self._is_user and file_cards:
+            with contextlib.suppress(Exception):
+                if self._img_holder is None:
+                    _fh = QWidget()
+                    _fh.setStyleSheet("background: transparent;")
+                    _fr = QHBoxLayout(_fh)
+                    _fr.setContentsMargins(0, 0, 0, 0)
+                    _fr.setSpacing(8)
+                    self._img_holder = _fh
+                _fr = self._img_holder.layout()
+                for _nm, _sub, _bd in file_cards:
+                    _c = QFrame()
+                    _c.setObjectName("attachmentPreviewCard")
+                    _cl = QHBoxLayout(_c)
+                    _cl.setContentsMargins(10, 8, 12, 8)
+                    _cl.setSpacing(10)
+                    _pill = QLabel(_bd or "TXT")
+                    _pill.setFixedSize(42, 42)
+                    _pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                    _pill.setStyleSheet(
+                        f"font-size: 11px; font-weight: bold; color: {_ACTIVE_THEME['bg']}; "
+                        f"background-color: {_ACTIVE_THEME['accent']}; border-radius: 10px;"
                     )
-                    thumb_label.setPixmap(scaled)
-                    thumb_label.setStyleSheet(
-                        "border-radius: 8px; margin-bottom: 4px;"
-                    )
-                    card_layout.addWidget(thumb_label)
-                    self._content_start_index += 1
+                    _tx = QVBoxLayout()
+                    _tx.setSpacing(0)
+                    _n1 = QLabel(_nm if len(_nm) <= 30 else _nm[:27] + "...")
+                    _n1.setToolTip(_nm)
+                    _n1.setStyleSheet("font-size: 13px; font-weight: 600; color: #ffffff; background: transparent;")
+                    _n2 = QLabel(_sub)
+                    _n2.setStyleSheet("font-size: 11px; color: #c4cad6; background: transparent;")
+                    _tx.addWidget(_n1)
+                    _tx.addWidget(_n2)
+                    _cl.addWidget(_pill)
+                    _cl.addLayout(_tx)
+                    _fr.addWidget(_c)
 
         if self._is_user or is_error:
             text_view = AutoResizingTextBrowser()
-            text_view.setPlainText(content)
+            # El título rojo "ERROR" ya lo dice: no repetir "[ERROR]" en el texto.
+            _shown = re.sub(r"^\s*\[ERROR\]\s*", "", content) if is_error else content
+            if is_error:
+                try:   # 3-dic: mensaje humano (que paso y que hacer); el detalle tecnico queda al final
+                    from errores_humanos import humanizar as _hum
+                    _shown = _hum(content, ingles=(self._lang == "English"))
+                except Exception:
+                    pass
+            text_view.setPlainText(_shown)
             card_layout.addWidget(text_view)
             text_view.update_height()
         else:
@@ -4982,37 +6642,159 @@ class MessageBubble(QWidget):
         footer_row = QHBoxLayout(self._footer_widget)
         footer_row.setContentsMargins(0, 0, 0, 0)
         footer_row.setSpacing(8)
-        footer_row.addStretch(1)
-        footer_row.addWidget(timestamp_label)
+        if is_error:
+            footer_row.addStretch(1)
+            footer_row.addWidget(timestamp_label)
+        elif self._is_user:
+            # Sin hora visible dentro de tu mensaje: queda al pasar el mouse.
+            timestamp_label.hide()
+            footer_row.setContentsMargins(0, 6, 0, 0)       # un poco mas abajo del globo
+            self._footer_widget.setVisible(False)
+        else:
+            # Respuesta del asistente: sin hora repetida (queda como
+            # tooltip) y el botón ⋮ pegado al mensaje, a la izquierda.
+            timestamp_label.hide()
+            # sin tooltip con la hora: aparecia ("15:31") al dejar el mouse quieto sobre la respuesta en curso
+            footer_row.setContentsMargins(0, 8, 0, 0)
 
-        if not self._is_user and not is_error:
-            self.options_btn = QPushButton("⋮")
-            self.options_btn.setFixedSize(24, 24)
-            self.options_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            self.options_btn.setStyleSheet("""
-                QPushButton {
-                    background: transparent;
-                    color: #8B92A5;
-                    border: none;
-                    font-weight: bold;
-                    font-size: 14px;
-                }
-                QPushButton:hover {
-                    color: #FFFFFF;
-                    background: #1F2430;
-                    border-radius: 4px;
-                }
-            """)
-            self.options_btn.clicked.connect(self._show_options_menu)
-            footer_row.addWidget(self.options_btn)
+        if not is_error:
+            self._build_hover_bar(footer_row, tr)
 
-        card_layout.addWidget(self._footer_widget)
+        _below = self._is_user and not is_error         # el pie del usuario va DEBAJO del globo, no dentro
+        if not _below:
+            card_layout.addWidget(self._footer_widget)
+        # Mientras la respuesta está vacía (procesando) no se muestra el
+        # pie: antes aparecía "hora ⋮" suelto debajo del mensaje del usuario.
+        if not self._is_user and not (content or "").strip():
+            self._footer_widget.setVisible(False)
 
         if self._is_user:
             outer_layout.addStretch(1)
-            outer_layout.addWidget(self._card, 0)
+            if _below:
+                col = QVBoxLayout()
+                col.setContentsMargins(0, 0, 0, 0)
+                col.setSpacing(0)
+                outer_layout.addLayout(col, 0)          # primero al layout del mensaje: asi los widgets tienen padre
+                if self._img_holder is not None:
+                    col.addWidget(self._img_holder, 0, Qt.AlignmentFlag.AlignRight)
+                    col.addSpacing(6)
+                col.addWidget(self._card, 0, Qt.AlignmentFlag.AlignRight)
+                if self._img_holder is not None and not (content or "").strip():
+                    self._card.setVisible(False)        # solo imagen: sin marco/globo
+                col.addWidget(self._footer_widget, 0, Qt.AlignmentFlag.AlignRight)
+                self._footer_widget.setVisible(True)
+            else:
+                outer_layout.addWidget(self._card, 0)
         else:
             outer_layout.addWidget(self._card, 1)
+
+    def _open_image_viewer(self, idx: int = 0) -> None:
+        try:
+            self._viewer = IMGV.ImageViewerDialog(self._viewer_paths, idx, self.window(), self._lang)
+            self._viewer.show()
+        except Exception:
+            pass
+
+    # --- barra de botones que aparece SOLO al pasar el mouse por el mensaje ---------------------------------
+    def _build_hover_bar(self, footer_row: QHBoxLayout, tr) -> None:
+        from PyQt6.QtWidgets import QToolButton
+        self._hover_bar = QWidget()
+        bar = QHBoxLayout(self._hover_bar)
+        bar.setContentsMargins(0, 0, 0, 0)
+        bar.setSpacing(2)
+
+        def mk(icon_name: str, tip: str, slot) -> QToolButton:
+            b = QToolButton()
+            b.setIcon(icons.icon(icon_name, "#8E8E8E", 15))
+            b.setIconSize(QSize(15, 15))
+            b.setFixedSize(26, 26)
+            b.setToolTip(tip)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setStyleSheet(
+                "QToolButton { background: transparent; border: none; border-radius: 6px; }"
+                "QToolButton:hover { background: #2A2A2A; }")
+            b.clicked.connect(slot)
+            return b
+
+        copy_tip = "Copy" if self._lang == "English" else "Copiar"
+        self._btn_copy = mk("clipboard", copy_tip, self._on_copy_clicked)
+        if self._is_user:
+            footer_row.addStretch(1)
+            bar.addWidget(self._btn_copy)
+        else:
+            bar.addWidget(mk("speaker", tr["tts_listen"], lambda: self.tts_requested.emit(self._content)))
+            bar.addWidget(mk("stop", tr["tts_stop"], lambda: self.tts_stop_requested.emit()))
+            bar.addWidget(self._btn_copy)
+        self._meta_label = QLabel("")
+        self._meta_label.setStyleSheet("color: #6E6E6E; font-size: 11px; background: transparent;")
+        bar.addSpacing(6)
+        bar.addWidget(self._meta_label)
+        footer_row.addWidget(self._hover_bar)
+        if not self._is_user:
+            footer_row.addStretch(1)
+        self._footer_widget.setFixedHeight(28)      # reserva el espacio; la barra solo se muestra/oculta
+        self._hover_bar.setVisible(False)
+        # (no mostrar aqui el pie: aun no tiene padre y aparecia un instante como ventana suelta; se muestra tras addWidget)
+        self._refresh_meta()
+
+    def _on_copy_clicked(self) -> None:
+        QApplication.clipboard().setText(self._content)
+        self._btn_copy.setToolTip("Copiado" if self._lang != "English" else "Copied")
+        _flash_copiado(self._btn_copy, "clipboard", "#8E8E8E", 15)
+
+    @staticmethod
+    def _ago(seconds: float, english: bool) -> str:
+        s = max(0, int(seconds))
+        if s < 10:
+            return "just now" if english else "ahora mismo"
+        if s < 60:
+            n, u = s, ("s", "s")
+        elif s < 3600:
+            n, u = s // 60, ("min", "min")
+        elif s < 86400:
+            n, u = s // 3600, ("h", "h")
+        else:
+            n, u = s // 86400, ("d", "d")
+        return ("%d%s ago" % (n, u[0])) if english else ("hace %d %s" % (n, u[1]))
+
+    def set_generation_seconds(self, seconds: Optional[int]) -> None:
+        self._gen_seconds = int(seconds) if seconds else None
+        self._refresh_meta()
+
+    def _refresh_meta(self) -> None:
+        lab = getattr(self, "_meta_label", None)
+        if lab is None:
+            return
+        en = self._lang == "English"
+        ago = self._ago(time.time() - self._created_at, en)
+        if self._is_user:
+            lab.setText(("sent " if en else "enviado ") + ago)
+        else:
+            txt = ("generated " if en else "generado ") + ago
+            if self._gen_seconds:
+                txt += (" · took %ds" if en else " · tardó %ds") % self._gen_seconds
+            lab.setText(txt)
+
+    def _fade_bar(self, target: float) -> None:
+        bar = getattr(self, "_hover_bar", None)
+        if bar is not None:
+            bar.setVisible(target > 0.5)
+
+    def enterEvent(self, event) -> None:
+        self._refresh_meta()
+        self._fade_bar(1.0)
+        if self._hover_timer is None:
+            self._hover_timer = QTimer(self)
+            self._hover_timer.setInterval(1000)
+            self._hover_timer.timeout.connect(self._refresh_meta)
+        self._hover_timer.start()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._fade_bar(0.0)
+        if self._hover_timer is not None:
+            self._hover_timer.stop()
+        super().leaveEvent(event)
 
     def _show_options_menu(self) -> None:
         tr = I18N.get(self._lang, I18N["Español"])
@@ -5067,6 +6849,7 @@ class MessageBubble(QWidget):
     def _add_assistant_content(
         self, layout: QVBoxLayout, content: str
     ) -> None:
+        content = self._promote_commands(content)
         matches = list(self.CODE_PATTERN.finditer(content))
 
         if not matches:
@@ -5129,15 +6912,164 @@ class MessageBubble(QWidget):
         directo al setMarkdown() de siempre, sin el costo del segundo
         paso.
         """
+        # Un título en negrita solo en su línea ("**Arreglo**") seguido de
+        # texto en la línea de abajo se pegaba en la misma línea (en
+        # Markdown un solo salto no separa). Se agrega una línea en blanco.
+        text = re.sub(r"(?m)^(\s*\*\*[^*\n]+\*\*:?[ \t]*)\n(?=[ \t]*\S)", r"\1\n\n", text or "")
+        text = re.sub(r"(?m)(\S[ \t]*)\n(?=[ \t]*\*\*[^*\n]+\*\*:?[ \t]*$)", r"\1\n\n", text)
         text_with_placeholders, placeholders = math_render.extract_equations_as_placeholders(text)
         view.setMarkdown(text_with_placeholders)
+        MessageBubble._style_inline_code(view)
+        MessageBubble._space_bold_headings(view)
+        MessageBubble._soften_tables(view)
         if placeholders:
             html = math_render.splice_images_into_html(view.document().toHtml(), placeholders)
             view.document().setHtml(html)
 
+    _CMD_HEAD = re.compile(
+        r"^(?:python3?|py|pip3?|pipx|uv|conda|cd|dir|ls|git|npm|npx|node|yarn|ollama|cmd|powershell|pwsh|set|setx|echo|mkdir|"
+        r"copy|move|del|rm|taskkill|curl|winget|code|docker|start|notepad|\$env:|\.[\\/]|[A-Za-z]:[\\/]).*", re.I)
+
+    @classmethod
+    def _looks_like_command(cls, cmd: str) -> bool:
+        c = (cmd or "").strip()
+        if len(c) < 6 or "\n" in c:
+            return False
+        return bool(cls._CMD_HEAD.match(c)) and (" " in c or c.startswith("$") or c.lower().endswith(".exe"))
+
+    @classmethod
+    def _promote_commands(cls, text: str) -> str:
+        """Un comando que el modelo escribio entre `comillas` y que queda solo en su renglon (o al final de una frase que
+        termina en «:») pasa a un bloque oscuro con boton Copiar, como en Claude. El resto del texto no cambia."""
+        if not text or "`" not in text:
+            return text
+        out, in_fence = [], False
+        for line in text.split("\n"):
+            if line.lstrip().startswith("```"):
+                in_fence = not in_fence
+                out.append(line)
+                continue
+            if in_fence:
+                out.append(line)
+                continue
+            m = re.match(r"^(?P<pre>.*?)`(?P<cmd>[^`]+)`[.;]?\s*$", line)
+            if m and cls._looks_like_command(m.group("cmd")):
+                pre = re.sub(r"^\s*(?:[-*\u2022]\s+|\d+[.)]\s+)", "", m.group("pre")).strip()
+                if not pre or pre.endswith(":") or pre.endswith("\uff1a"):
+                    if pre:
+                        out.append(pre)
+                        out.append("")
+                    out.append("```shell")
+                    out.append(m.group("cmd").strip())
+                    out.append("```")
+                    continue
+            out.append(line)
+        return "\n".join(out)
+
+    @staticmethod
+    def _style_inline_code(view: "AutoResizingTextBrowser") -> None:
+        """Codigo en linea (`algo`) con fondo oscuro y color propio, como los chips de codigo de Claude."""
+        try:
+            from PyQt6.QtGui import QTextCharFormat, QTextBlockFormat
+            doc = view.document()
+            if os.environ.get("SOVNODE_CHAT_LINEH", "1") == "1":
+                _bf = QTextBlockFormat()
+                _bf.setLineHeight(150.0, QTextBlockFormat.LineHeightTypes.ProportionalHeight.value)
+                _cur = QTextCursor(doc)
+                _cur.select(QTextCursor.SelectionType.Document)
+                _cur.mergeBlockFormat(_bf)
+            bg, fg = QColor("#2B2B2B"), QColor("#F0B27A")
+            block = doc.begin()
+            while block.isValid():
+                spans = []
+                it = block.begin()
+                while not it.atEnd():
+                    fr = it.fragment()
+                    if fr.isValid():
+                        cf = fr.charFormat()
+                        fam = cf.font().family().lower()
+                        if cf.fontFixedPitch() or any(k in fam for k in ("mono", "consolas", "courier", "menlo")):
+                            spans.append((fr.position(), fr.position() + fr.length()))
+                    it += 1
+                for a, b in spans:
+                    cur = QTextCursor(doc)
+                    cur.setPosition(a)
+                    cur.setPosition(b, QTextCursor.MoveMode.KeepAnchor)
+                    f = QTextCharFormat()
+                    f.setBackground(bg)
+                    f.setForeground(fg)
+                    cur.mergeCharFormat(f)
+                block = block.next()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _soften_tables(view: "AutoResizingTextBrowser") -> None:
+        """Tablas con bordes grises suaves, celdas con aire y encabezado con fondo."""
+        try:
+            doc = view.document()
+            border = QColor(_ACTIVE_THEME.get("border", "#333333"))
+            head_bg = QColor(_ACTIVE_THEME.get("card", "#1F1F1F"))
+            for frame in doc.rootFrame().childFrames():
+                table = frame if hasattr(frame, "cellAt") else None
+                if table is None:
+                    continue
+                fmt = table.format()
+                fmt.setBorder(1)
+                fmt.setBorderBrush(QBrush(border))
+                fmt.setBorderStyle(QTextFrameFormat.BorderStyle.BorderStyle_Solid)
+                fmt.setCellSpacing(0)
+                fmt.setCellPadding(6)
+                fmt.setTopMargin(6)
+                fmt.setBottomMargin(6)
+                with contextlib.suppress(Exception):
+                    fmt.setBorderCollapse(True)
+                table.setFormat(fmt)
+                for c in range(table.columns()):
+                    cell = table.cellAt(0, c)
+                    cf = cell.format()
+                    cf.setBackground(QBrush(head_bg))
+                    cell.setFormat(cf)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _space_bold_headings(view: "AutoResizingTextBrowser") -> None:
+        """Deja aire (margen superior) antes de cada título en negrita que
+        ocupa su propio renglón ("**Arreglo**"), salvo el primero."""
+        try:
+            doc = view.document()
+            block = doc.begin()
+            first = True
+            while block.isValid():
+                txt = block.text().strip()
+                if txt and len(txt) <= 60:
+                    it = block.begin()
+                    all_bold, any_frag = True, False
+                    while not it.atEnd():
+                        frag = it.fragment()
+                        if frag.isValid() and frag.text().strip():
+                            any_frag = True
+                            if frag.charFormat().fontWeight() < 600:
+                                all_bold = False
+                                break
+                        it += 1
+                    if any_frag and all_bold and not block.textList():
+                        if not first:
+                            cur = QTextCursor(block)
+                            fmt = block.blockFormat()
+                            fmt.setTopMargin(10)
+                            cur.setBlockFormat(fmt)
+                first = False
+                block = block.next()
+        except Exception:
+            pass
+
     @staticmethod
     def _add_markdown_view(layout: QVBoxLayout, text: str) -> None:
         view = AutoResizingTextBrowser()
+        view.setObjectName("assistantText")
+        _estilo_texto_chat(view)
         MessageBubble._render_markdown_with_equations(view, text)
         layout.addWidget(view)
         view.update_height()
@@ -5153,6 +7085,9 @@ class MessageBubble(QWidget):
         documento en cada tick de streaming.
         """
         self._content = new_content
+        if (new_content or "").strip() and hasattr(self, "_footer_widget") \
+                and not self._is_user and self._footer_widget.isHidden():
+            self._footer_widget.setVisible(True)
         now = time.time()
         elapsed_ms = (now - self._last_render_ts) * 1000.0
 
@@ -5201,7 +7136,30 @@ class MessageBubble(QWidget):
             self._pending_render_timer.stop()
         self._flush_pending_render()
 
+    _TOOL_JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*\{\s*\"tool\"\s*:.*?(```|$)", re.S)
+    _TOOL_JSON_BARE_RE = re.compile(r"(?m)^\s*\{\s*\"tool\"\s*:.*$")
+
+    @classmethod
+    def _hide_tool_json(cls, text: str) -> str:
+        """El pedido interno de herramienta ({"tool": "read_file", ...}) no es
+        parte de la respuesta: no se muestra en la burbuja (pedido del usuario)."""
+        if not text or '"tool"' not in text:
+            return text
+        text = cls._TOOL_JSON_BLOCK_RE.sub("", text)
+        text = cls._TOOL_JSON_BARE_RE.sub("", text)
+        return text.strip()
+
     def _render_content_now(self, new_content: str) -> None:
+        _fence_abierto = False
+        if not self._is_user:
+            new_content = self._promote_commands(self._hide_tool_json(new_content))
+            # Pedido 2026-11-29: un bloque de codigo que todavia se esta escribiendo (``` sin cerrar)
+            # se muestra YA dentro del marco, no como texto suelto.
+            if new_content.count("```") % 2 == 1:
+                new_content += "\n```"
+                _fence_abierto = True
+            if hasattr(self, "_footer_widget"):
+                self._footer_widget.setVisible(bool((new_content or "").strip()))
         # BLINDAJE (bug real, MEDIDO 2026-09-09 — video demo, "Detener" a
         # mitad de un streaming): `self._card` es un QFrame HIJO de este
         # QWidget. Si el bubble ya fue quitado del layout de chat (Detener
@@ -5287,6 +7245,7 @@ class MessageBubble(QWidget):
                             code=code,
                             language=language,
                             lang=self._lang,
+                            streaming=_fence_abierto and match is matches[-1],
                         )
                     card_layout.insertWidget(insert_idx, content_widget)
                     insert_idx += 1
@@ -5301,6 +7260,8 @@ class MessageBubble(QWidget):
         layout: QVBoxLayout, index: int, text: str
     ) -> None:
         view = AutoResizingTextBrowser()
+        view.setObjectName("assistantText")
+        _estilo_texto_chat(view)
         MessageBubble._render_markdown_with_equations(view, text)
         layout.insertWidget(index, view)
         view.update_height()
@@ -5433,12 +7394,126 @@ class DonationDialog(QDialog):
         )
 
 
+class HomeScreen(QWidget):
+    """Pantalla de inicio ("Crear"), estilo Claude: saludo grande y, debajo, la caja de escribir centrada con modelo y esfuerzo."""
+
+    _SUBS_ES = [
+        "No necesitas saberlo todo. Necesitas empezar.",
+        "Un paso pequeño hoy vale más que un plan perfecto.",
+        "Lo difícil de hoy es la experiencia de mañana.",
+        "Tu próximo proyecto empieza con una sola pregunta.",
+    ]
+    _SUBS_EN = [
+        "You don't need to know everything. You need to start.",
+        "One small step today beats a perfect plan.",
+        "Today's hard part is tomorrow's experience.",
+        "Your next project starts with a single question.",
+    ]
+    _DAYS_ES = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"]
+    _DAYS_EN = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+
+    def __init__(self, parent) -> None:
+        super().__init__(parent)
+        self.setObjectName("homeScreen")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addStretch(5)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        self.column = QVBoxLayout()
+        self.column.setSpacing(14)
+        col_host = QWidget()
+        col_host.setObjectName("homeColumn")
+        col_host.setMaximumWidth(780)
+        col_host.setMinimumWidth(680)
+        col_host.setLayout(self.column)
+        self.column.setContentsMargins(0, 0, 0, 0)
+        self.greeting = QLabel("")
+        self.greeting.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.greeting.setStyleSheet("font-family: Georgia, 'Times New Roman', serif; font-size: 34px; color: #EDEDED; background: transparent;")
+        self.sub = QLabel("")
+        self.sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.sub.setStyleSheet("font-size: 13px; color: #8E8E8E; background: transparent;")
+        # Logo de SovNode (animado: "respira" suavemente) junto al saludo.
+        self._logo_label = QLabel()
+        self._logo_label.setFixedSize(56, 56)
+        self._logo_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._logo_label.setStyleSheet("background: transparent;")
+        self._logo_src = None
+        with contextlib.suppress(Exception):
+            _pm = QIcon(get_resource_path("logo.ico")).pixmap(128, 128)
+            if not _pm.isNull():
+                self._logo_src = _pm
+        self._logo_anim = None
+        if self._logo_src is not None:
+            self._set_logo_size(44)
+            self._logo_anim = QVariantAnimation(self)
+            self._logo_anim.setStartValue(42.0)
+            self._logo_anim.setKeyValueAt(0.5, 52.0)
+            self._logo_anim.setEndValue(42.0)
+            self._logo_anim.setDuration(2400)
+            self._logo_anim.setEasingCurve(QEasingCurve.Type.InOutSine)
+            self._logo_anim.setLoopCount(-1)
+            self._logo_anim.valueChanged.connect(lambda v: self._set_logo_size(int(v)))
+            # ida y vuelta: al terminar cada ciclo invierte el sentido
+            self._logo_anim.finished.connect(lambda: None)
+        else:
+            self._logo_label.hide()
+        _greet_row = QHBoxLayout()
+        _greet_row.setSpacing(12)
+        _greet_row.addStretch(1)
+        _greet_row.addWidget(self._logo_label)
+        _greet_row.addWidget(self.greeting)
+        _greet_row.addStretch(1)
+        self.column.addLayout(_greet_row)
+        self.column.addWidget(self.sub)
+        self.column.addSpacing(10)
+        row.addWidget(col_host, 12)
+        row.addStretch(1)
+        outer.addLayout(row)
+        outer.addStretch(7)
+        self.hide()
+
+    def _set_logo_size(self, px: int) -> None:
+        if self._logo_src is not None:
+            self._logo_label.setPixmap(self._logo_src.scaled(
+                px, px, Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation))
+
+    def showEvent(self, e) -> None:
+        super().showEvent(e)
+        if getattr(self, "_logo_anim", None) is not None:
+            self._logo_anim.setDirection(QAbstractAnimation.Direction.Forward)
+            self._logo_anim.start()
+
+    def hideEvent(self, e) -> None:
+        super().hideEvent(e)
+        if getattr(self, "_logo_anim", None) is not None:
+            self._logo_anim.stop()
+
+    def set_content(self, en: bool, bg: str = "#171717", accent: str = "#E07A5F") -> None:
+        import random
+        wd = datetime.now().weekday()
+        h = datetime.now().hour
+        if en:
+            g = f"Happy {self._DAYS_EN[wd]}"
+        else:
+            g = f"Feliz {self._DAYS_ES[wd]}"
+        self.greeting.setText(f"{g}, Stephen")
+        self.sub.setText(random.choice(self._SUBS_EN if en else self._SUBS_ES))
+        self.setStyleSheet(f"QWidget#homeScreen {{ background: {bg}; }}")
+
+
 class MainWindow(QMainWindow):
+    # (estado "start"/"done", exito, segundos) emitido desde el hilo de compresion de memoria
+    memory_status = pyqtSignal(str, bool, float, str)
+    local_models_ready = pyqtSignal(list)    # nombres de modelos instalados en Ollama (desde un hilo)
 
     def __init__(self) -> None:
         super().__init__()
 
-        self._theme_name = "Cyberpunk Dark"
+        self._theme_name = "Minimal Dark"
         # BLINDAJE (2026-09-19, patch_qt73 -- pedido explícito del
         # usuario: "añade que el lenguaje se guarde el ultimo que
         # elegiste, es engorroso ser ingles y cambiar a cada rato de
@@ -5462,6 +7537,8 @@ class MainWindow(QMainWindow):
             "ui/language", "Español", type=str
         )
         self._current_lang = _saved_lang if _saved_lang in ("Español", "English") else "Español"
+        if LF is not None:
+            LF.poner_idioma(self._current_lang)
         self._turn_count = 0
         self._is_online = False
         self._last_ollama_status: Optional[bool] = None
@@ -5472,11 +7549,20 @@ class MainWindow(QMainWindow):
         self._tts_worker: Optional[TTSWorker] = None
         self.tts_enabled: bool = False
         self._thinking_widget: Optional[ThinkingWidget] = None
+        self._pending_steps: List[Tuple[str, str]] = []
         self._terminal_visible = False
         self._last_web_mode: Optional[str] = None
 
         self.wal = WriteAheadLog()
         self.orchestrator = Orchestrator(wal=self.wal)
+        self._last_thinking_widget: Optional[ThinkingWidget] = None
+        self.memory_status.connect(self._on_memory_status)
+        # El hook se llama desde un hilo de fondo: emitir una senal de Qt es seguro entre hilos.
+        self.orchestrator.conversation_memory_hook = (
+            lambda state, ok, secs, detail="": self.memory_status.emit(
+                str(state), bool(ok), float(secs), str(detail or "")
+            )
+        )
         self.orchestrator.set_language(self._current_lang)
 
         self.ollama_mgr = OllamaProcessManager(
@@ -5558,6 +7644,9 @@ class MainWindow(QMainWindow):
         self._adv_turn_problem_names: List[str] = []
 
         self._stream_buffer = ""
+        if os.environ.get("SOVNODE_LAG_LOG", "1") != "0":
+            with contextlib.suppress(Exception):
+                self._lag_watchdog = UiLagWatchdog(self)
         self._render_timer = QTimer(self)
         self._render_timer.setInterval(50)
         self._render_timer.timeout.connect(self._flush_stream_buffer)
@@ -5578,6 +7667,9 @@ class MainWindow(QMainWindow):
         self.vector_autosave_timer.timeout.connect(self._autosave_vector_indices)
         self.vector_autosave_timer.start(600000)
 
+        if os.environ.get("SOVNODE_NATIVE_TITLEBAR", "0").strip() != "1":
+            self.setWindowFlag(Qt.WindowType.FramelessWindowHint, True)     # barra superior propia (title_bar.py)
+            self._edge_resizer = TBAR.EdgeResizer(self)
         self.setWindowTitle(APP_TITLE)
         self.setMinimumSize(1024, 700)
 
@@ -5599,12 +7691,13 @@ class MainWindow(QMainWindow):
         self._create_ui()
         self._load_persisted_workspaces()
         self._load_cloud_settings()
+        self._refresh_cloud_model_list()
         self._apply_theme(self._theme_name)
         self._create_tray_icon()
 
         self._run_health_check()
         self._show_first_time_setup_dialog()
-        self._add_bubble("assistant", I18N[self._current_lang]["welcome_msg"])
+        pass  # la pantalla de inicio reemplaza el mensaje de bienvenida
 
         self._terminal_log(
             I18N[self._current_lang]["log_init_ok"], "ok"
@@ -5842,6 +7935,10 @@ class MainWindow(QMainWindow):
 
     def _terminal_log(self, message: str, level: str = "info") -> None:
         """Registra logs en la consola gráfica con auto-scroll activo."""
+        if LF is not None and LF.ingles():
+            message = LF.traducir(str(message))
+        with contextlib.suppress(Exception):
+            UiLagWatchdog.recent_logs.append("%s %s" % (time.strftime("%H:%M:%S"), str(message)[:150]))
         if hasattr(self, "terminal_output") and self.terminal_output is not None:
             formatted = format_terminal_log(message, level)
             self.terminal_output.append(formatted)
@@ -5924,11 +8021,140 @@ class MainWindow(QMainWindow):
                 "ok",
             )
 
-    def _remove_thinking_widget(self) -> None:
+    def _on_memory_status(self, state: str, ok: bool, secs: float, detail: str = "") -> None:
+        """La compresion de memoria se muestra en la MISMA pestanita del turno (arriba de la respuesta)."""
+        w = self._last_thinking_widget
+        valid = w is not None and not sip.isdeleted(w)
+        if state == "start":
+            if valid:
+                w.resume("Comprimiendo la memoria de la conversación…")
+                w.add_step("info", "Memoria: comprimiendo la conversación (modelo local, sin costo)", force=True)
+            self._terminal_log("[MEMORIA] comprimiendo la conversación (modelo local)…", "system")
+        elif state == "done":
+            if valid:
+                w.add_step(
+                    "check" if ok else "warn",
+                    f"Memoria actualizada ({secs:.1f}s)" if ok else f"Memoria omitida ({secs:.1f}s): {detail or 'sin detalle'}",
+                    force=True,
+                )
+                w.settle()
+            self._terminal_log(
+                f"[MEMORIA] compresión {'OK' if ok else 'omitida: ' + (detail or 'sin detalle')} ({secs:.1f}s)",
+                "ok" if ok else "warn",
+            )
+
+    def _remove_thinking_widget(self, keep: bool = False) -> None:
+        """`keep=True`: si el turno tuvo pasos, el widget se congela y queda en el
+        chat como "Trabajo Ns · N pasos" desplegable (colocado ANTES de la respuesta)."""
+        self._pending_steps = []
+        w = self._thinking_widget
+        if w is None:
+            return
+        self._thinking_widget = None
+        if keep and w.step_count() > 0:
+            w.freeze()
+            self._last_thinking_widget = w
+            try:
+                bubble = self._current_stream_bubble
+                if bubble is not None:
+                    idx = self.chat_layout.indexOf(bubble)
+                    if idx != -1:
+                        self.chat_layout.removeWidget(w)
+                        self.chat_layout.insertWidget(idx, w)
+            except Exception:
+                pass
+            return
+        w.stop()
+        w.deleteLater()
+
+    @staticmethod
+    def _step_from_log(message: str) -> Optional[Tuple[str, str]]:
+        """Traduce una linea de log del pipeline a un paso corto y claro (o None si es ruido tecnico)."""
+        m = (message or "").strip().lstrip("·└┌─│ ").strip()
+        try:
+            if m.startswith("[PASO]"):
+                cuerpo = m[6:].strip()
+                nombre, _, resto = cuerpo.partition(" ")
+                arch = resto.strip().strip("'\"")
+                if nombre == "write_file":
+                    return ("tool_silent", "write_file")  # la fila la pone el resultado ("Editó x" / "Creó x")
+                if nombre == "read_file":
+                    return ("tool", f"Leyó {arch}" if arch else "Leyó un archivo")
+                if nombre == "list_dir":
+                    return ("tool", "Listó la carpeta")
+                if nombre == "run_cmd":
+                    return ("tool", "Ejecutó un comando")
+                return ("tool", cuerpo[:90])
+            if m.startswith("[MODELO]"):
+                t = " ".join(m[8:].split())
+                t = re.sub(r"^PLAN:\s*", "", t)
+                corte = re.search(r"(?<=[.!?])\s", t)
+                if corte and corte.start() >= 40:
+                    t = t[:corte.start()]
+                return ("model", (t[:150].rstrip() + "…") if len(t) > 150 else t)
+            if m.startswith("[HALLAZGO]"):
+                r = re.search(r"Archivo (reescrito|escrito|editado) exitosamente en '([^']+)'", m)
+                if r:
+                    return ("tool_done", ("Creó " if r.group(1) == "escrito" else "Editó ") + r.group(2))
+                return None
+            if m.startswith("[REVISION]"):
+                t = m[10:].strip()
+                return ("check", "Revisión automática: " + ("sin problemas" if "limpia" in t.lower() else t[:90]))
+            if m.startswith("[EDICION]"):
+                t = m[9:].strip()
+                r = re.search(r"editado con (\d+) parche", t)
+                if r:
+                    return ("tool_done", "Editó con %s parche(s); copia de seguridad guardada" % r.group(1))
+                if "reescrito" in t:
+                    return ("tool_done", "Reescribió el archivo; copia de seguridad guardada")
+                if "error al ejecutarse" in t or "no paso" in t or "no funciono" in t:
+                    return ("warn", t[:140])
+                return ("info", t[:140])
+            if m.startswith("[PROYECTO]"):
+                t = m[10:].strip()
+                if "error al ejecutarse" in t:
+                    return ("warn", "La página dio un error al ejecutarse: " + t.split("navegador:")[-1].strip()[:110])
+                if "llamada de correccion" in t:
+                    return ("info", "Pidiendo una corrección al modelo")
+                return ("info", (t[:1].upper() + t[1:])[:150])
+            if m.startswith("[CALIDAD]"):
+                return ("info", "Lista de calidad: " + m[9:].split(":", 1)[-1].strip()[:170])
+            if m.startswith("[OJOS]"):
+                t = m[6:].strip()
+                if t.startswith("lista del pedido"):
+                    return ("check", "Miró la captura: " + t.split(":", 1)[-1].strip()[:170])
+                if t.startswith("corregido"):
+                    return ("tool_done", "Corrigió tras mirar: " + t.split(":", 1)[-1].strip()[:150])
+                if "no encontro defectos" in t:
+                    return ("check", "Miró la captura: sin defectos visuales claros")
+                if "no se pudo" in t or "no paso" in t or "error" in t:
+                    return ("warn", (t[:1].upper() + t[1:])[:140])
+                return ("info", (t[:1].upper() + t[1:])[:150])
+            if m.startswith("[CARRIL UNICO]"):
+                return ("info", "Una sola llamada al modelo; Python revisó el resultado")
+            if m.startswith("[ALARMA]"):
+                if "salida grande" in m:
+                    return None
+                return ("warn", m[8:].strip()[:140])
+            if ("Claude API (" in m or "Gemini API (" in m) and "$" in m:
+                mod = re.search(r"\(([^)]+)\)", m)
+                costo = re.findall(r"\$\d+(?:\.\d+)?", m)
+                if mod and costo:
+                    return ("cost", f"Llamada a {mod.group(1)} · {costo[0]}")
+                return None
+        except Exception:
+            return None
+        return None  # el resto (ruta, presupuesto, medidas, caché...) queda solo en la Terminal
+
+    def _feed_thinking_step(self, message: str) -> None:
+        step = self._step_from_log(message)
+        if step is None:
+            return
         if self._thinking_widget is not None:
-            self._thinking_widget.stop()
-            self._thinking_widget.deleteLater()
-            self._thinking_widget = None
+            self._thinking_widget.add_step(*step)
+        else:
+            self._pending_steps.append(step)
+            del self._pending_steps[:-80]
 
     def _on_worker_log_message(self, message: str) -> None:
         """
@@ -5943,10 +8169,35 @@ class MainWindow(QMainWindow):
         -- ningún dato nuevo se pierde en el modo clásico, es puramente
         una rama de presentación.
         """
+        # 1-dic: paso a paso en vivo (Direccion > Escribiendo > Revision Python > Arreglos > Guardado)
+        with contextlib.suppress(Exception):
+            if getattr(self, "pasos_proyecto", None) is not None:
+                self.pasos_proyecto.evento(message, getattr(self, "_current_lang", "Español"))
+        # Al terminar de escribir/editar un archivo (ANTES de que el modelo redacte su explicacion) se ofrece probarlo
+        try:
+            if re.search(r"Archivo .{0,200}(?:escrito|editado|reescrito) exitosamente", message or ""):
+                self._probar_en_turno()  # directo: el panel sale ANTES de que se muestre la respuesta
+        except Exception:
+            pass
+        # El texto que el modelo escribe ANTES de una herramienta ("voy a leer el
+        # archivo...") ya se muestra en el panel "Trabajo"; no debe quedarse en la
+        # burbuja de respuesta mientras carga. Se descarta lo transmitido hasta aqui.
+        try:
+            _m = (message or "").strip().lstrip("·└┌─│ ").strip()
+            if (_m.startswith("[MODELO]") or _m.startswith("[PASO]")) \
+                    and os.environ.get("SOVNODE_KEEP_PRETOOL_TEXT", "0") != "1":
+                self._stream_buffer = ""
+                _b = getattr(self, "_current_stream_bubble", None)
+                if _b is not None and getattr(_b, "_content", ""):
+                    _b._content = ""
+                    _b.update_content("")
+        except Exception:
+            pass
         if self._advanced_terminal_enabled:
             self._advanced_terminal_log(message)
         else:
             self._terminal_log(message, "system")
+        self._feed_thinking_step(message)
 
     def _on_intent_changed(self, icon: str, msg: str) -> None:
         if self._thinking_widget is None:
@@ -5955,6 +8206,9 @@ class MainWindow(QMainWindow):
             self.chat_layout.addWidget(self._thinking_widget)
             if item:
                 self.chat_layout.addItem(item)
+            for _k, _t in self._pending_steps:
+                self._thinking_widget.add_step(_k, _t)
+            self._pending_steps = []
         self._thinking_widget.set_intent(icon, msg)
 
     def _on_web_results_ready(self, data: dict) -> None:
@@ -6004,14 +8258,15 @@ class MainWindow(QMainWindow):
             self.chat_layout.addItem(item)
 
     def _on_chunk_received(self, chunk: str, ast_error: str) -> None:
-        self._remove_thinking_widget()
+        # El panel de pasos NO se congela al llegar el primer texto: el turno puede seguir (herramientas,
+        # segunda pasada) y el tiempo/los pasos deben seguir al dia. Se congela en _on_turn_completed.
         self._stream_buffer += chunk
 
     def _update_elapsed_timer(self) -> None:
         self._elapsed_seconds += 1
         if hasattr(self, "processing_label") and self.processing_label:
             proc_text = I18N[self._current_lang]["processing"]
-            self.processing_label.setText(f"⚡ {proc_text} ({self._elapsed_seconds}s)")
+            pass  # el cartel de "procesando" se quito; el contador de la tarjeta "Trabajó Ns" ya muestra el tiempo
 
     def _run_health_check(self) -> None:
         if (
@@ -6054,7 +8309,15 @@ class MainWindow(QMainWindow):
     def _refresh_bubble_widths(self) -> None:
         if not hasattr(self, "chat_scroll") or not self.chat_scroll:
             return
-        available_width = self.chat_scroll.viewport().width() - 30
+        available_width = min(self.chat_scroll.viewport().width() - 30, 860)
+        # Con la ventana ancha (>= 890 px de chat) el ancho util es SIEMPRE 860: antes se re-aplicaba a TODAS las
+        # burbujas en cada cambio de tamano (15+ cuadros al animar el panel) y cada una invalidaba su layout.
+        _firma = (len(self._bubble_widgets), id(self._bubble_widgets[-1]) if self._bubble_widgets else 0,
+                  len(self._web_card_widgets), id(self._web_card_widgets[-1]) if self._web_card_widgets else 0)
+        if available_width == getattr(self, "_last_bubble_width", None) and _firma == getattr(self, "_last_bubble_sig", None):
+            return
+        self._last_bubble_width = available_width
+        self._last_bubble_sig = _firma
         for bubble in self._bubble_widgets:
             bubble.set_available_width(available_width)
         for web_card in self._web_card_widgets:
@@ -6068,7 +8331,18 @@ class MainWindow(QMainWindow):
         central_widget.setObjectName("centralWidget")
         self.setCentralWidget(central_widget)
 
-        main_layout = QHBoxLayout(central_widget)
+        if os.environ.get("SOVNODE_NATIVE_TITLEBAR", "0").strip() == "1":
+            main_layout = QHBoxLayout(central_widget)
+        else:
+            _root_v = QVBoxLayout(central_widget)
+            _root_v.setContentsMargins(0, 0, 0, 0)
+            _root_v.setSpacing(0)
+            self.title_bar = TBAR.TitleBar(self)
+            _root_v.addWidget(self.title_bar)
+            _body_w = QWidget()
+            _body_w.setObjectName("bodyWidget")
+            _root_v.addWidget(_body_w, 1)
+            main_layout = QHBoxLayout(_body_w)
         main_layout.setContentsMargins(0, 0, 0, 0)
         main_layout.setSpacing(0)
 
@@ -6103,7 +8377,7 @@ class MainWindow(QMainWindow):
         tc_layout.setContentsMargins(10, 10, 10, 10)
         self.theme_title_label = QLabel(tr["theme_title"])
         self.theme_title_label.setObjectName("sectionTitle")
-        self.combo_theme = QComboBox()
+        self.combo_theme = _AnimCombo()
         self.combo_theme.addItems(list(THEMES.keys()))
         self.combo_theme.setCurrentText(self._theme_name)
         self.combo_theme.currentTextChanged.connect(self._on_theme_changed)
@@ -6116,7 +8390,7 @@ class MainWindow(QMainWindow):
         lc_layout.setContentsMargins(10, 10, 10, 10)
         self.lang_title_label = QLabel(tr["lang_title"])
         self.lang_title_label.setObjectName("sectionTitle")
-        self.combo_lang = QComboBox()
+        self.combo_lang = _AnimCombo()
         self.combo_lang.addItems(["Español", "English"])
         self.combo_lang.setCurrentText(self._current_lang)
         self.combo_lang.currentTextChanged.connect(self._on_lang_changed)
@@ -6184,7 +8458,7 @@ class MainWindow(QMainWindow):
         self.engine_title_label.setObjectName("sectionTitle")
         ec_layout.addWidget(self.engine_title_label)
 
-        self.combo_engine = QComboBox()
+        self.combo_engine = _AnimCombo()
         self.combo_engine.addItem(tr["engine_local"], "local")
         self.combo_engine.addItem(tr["engine_cloud"], "cloud")
         self.combo_engine.currentIndexChanged.connect(self._on_engine_changed)
@@ -6202,7 +8476,7 @@ class MainWindow(QMainWindow):
         self.cloud_provider_label.setObjectName("sectionTitle")
         ec_layout.addWidget(self.cloud_provider_label)
 
-        self.combo_cloud_provider = QComboBox()
+        self.combo_cloud_provider = _AnimCombo()
         self.combo_cloud_provider.addItem(
             tr["cloud_provider_anthropic"], self.orchestrator.CLOUD_PROVIDER_ANTHROPIC
         )
@@ -6224,7 +8498,7 @@ class MainWindow(QMainWindow):
         self.cloud_model_label.setObjectName("sectionTitle")
         ec_layout.addWidget(self.cloud_model_label)
 
-        self.cloud_model_input = QLineEdit()
+        self.cloud_model_input = _ModelCombo()
         self.cloud_model_input.setPlaceholderText(tr["cloud_model_placeholder"])
         self.cloud_model_input.setToolTip(tr["cloud_model_tooltip"])
         self.cloud_model_input.editingFinished.connect(self._on_cloud_model_edited)
@@ -6264,7 +8538,7 @@ class MainWindow(QMainWindow):
         self.cloud_budget_label.setObjectName("sectionTitle")
         ec_layout.addWidget(self.cloud_budget_label)
 
-        self.combo_cloud_budget = QComboBox()
+        self.combo_cloud_budget = _AnimCombo()
         self.combo_cloud_budget.addItem(tr["cloud_budget_option_1c"], 1)
         self.combo_cloud_budget.addItem(tr["cloud_budget_option_2c"], 2)
         self.combo_cloud_budget.addItem(tr["cloud_budget_option_4c"], 4)
@@ -6284,6 +8558,31 @@ class MainWindow(QMainWindow):
         self.section_engine.add_widget(status_card)
         self.section_engine.add_widget(model_card)
         self.section_engine.add_widget(engine_card)
+        # Panel "Modelos locales": instalar / desinstalar y un modelo por tarea (solo en modo Local).
+        from local_models_panel import LocalModelsPanel
+        self.local_models_card = QFrame()
+        self.local_models_card.setObjectName("sidebarCard")
+        _lm_layout = QVBoxLayout(self.local_models_card)
+        _lm_layout.setContentsMargins(14, 12, 14, 14)
+        self.local_models_panel = LocalModelsPanel(
+            in_use=lambda: {self.combo_local_model.currentData() or ""} | set(
+                (getattr(self.orchestrator, "local_roles", None) or {}).values()))
+        _lm_layout.addWidget(self.local_models_panel)
+        _saved_roles = {}
+        _qs = QSettings("SovNode", "SovNode")
+        for _k in ("selector", "reader", "editor"):
+            _v = _qs.value("local/roles/" + _k, "", type=str)
+            if _v:
+                _saved_roles[_k] = _v
+        self.local_models_panel.set_roles(_saved_roles)
+        if hasattr(self, "orchestrator"):
+            self.orchestrator.set_local_roles(_saved_roles)
+        self.local_models_panel.roles_changed.connect(self._on_local_roles_changed)
+        self.local_models_panel.models_changed.connect(
+            lambda: self._fill_local_models(self.local_models_panel.installed_names()))
+        self.local_models_panel.message.connect(lambda m: self._terminal_log(m, "info"))
+        self.section_engine.add_widget(self.local_models_card)
+        self.local_models_panel.refresh()
         sidebar_layout.addWidget(self.section_engine)
 
         workspaces_card = QFrame()
@@ -6300,6 +8599,15 @@ class MainWindow(QMainWindow):
         self.chk_workspace_tools.setToolTip(tr["workspace_tools_toggle_tooltip"])
         self.chk_workspace_tools.toggled.connect(self._on_workspace_tools_toggled)
         wc_layout.addWidget(self.chk_workspace_tools)
+        self.chk_small_model = QCheckBox(
+            "Small model (Haiku) for short, simple code requests" if self._current_lang == "English"
+            else "Modelo pequeño (Haiku) para pedidos cortos y simples de código")
+        self.chk_small_model.setToolTip(
+            "Only new, short code requests (e.g. a basic game). Edits, bugs and complex requests keep your normal model. Much cheaper per turn."
+            if self._current_lang == "English" else
+            "Solo pedidos de código NUEVO, cortos y simples (p. ej. un juego básico). Ediciones, bugs y pedidos complejos usan tu modelo normal. Mucho más barato por turno.")
+        self.chk_small_model.toggled.connect(self._on_small_model_toggled)
+        wc_layout.addWidget(self.chk_small_model)
 
         # BLINDAJE (2026-09-17): interruptor PROPIO para run_cmd,
         # independiente del de arriba -- ver el comentario junto a
@@ -6330,12 +8638,39 @@ class MainWindow(QMainWindow):
         workspaces_btn_row.addWidget(self.btn_add_workspace)
         workspaces_btn_row.addWidget(self.btn_remove_workspace)
         wc_layout.addLayout(workspaces_btn_row)
+        # 2-dic (pedido del usuario, "como Cowork"): las carpetas se anaden y eligen con el "+" junto al chat.
+        # La lista sigue existiendo (guarda las carpetas), pero ya no se muestra aqui. SOVNODE_LISTA_CARPETAS=1 la vuelve a mostrar.
+        if os.environ.get("SOVNODE_LISTA_CARPETAS", "0") != "1":
+            for _w_old in (self.workspaces_list, self.btn_add_workspace, self.btn_remove_workspace):
+                _w_old.setVisible(False)
+            _hint_ws = QLabel("Folders are added with the + next to the chat." if self._current_lang == "English"
+                              else "Las carpetas se añaden con el + junto al chat.")
+            _hint_ws.setWordWrap(True)
+            _hint_ws.setStyleSheet("color:%s; font-size:11px;" % _ACTIVE_THEME.get("secondary", "#8E8E8E"))
+            wc_layout.addWidget(_hint_ws)
 
         self.section_workspace = CollapsibleSection(
             "📁", tr["sidebar_section_workspace"], expanded=True,
         )
         self.section_workspace.add_widget(workspaces_card)
         sidebar_layout.addWidget(self.section_workspace)
+
+        if ARTE_P is not None:  # 4-dic: boton de la seccion Arte
+            self.btn_arte = QPushButton("🎨  " + ("Art" if self._current_lang == "English" else "Arte"))
+            self.btn_arte.setObjectName("secondaryButton")
+            self.btn_arte.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.btn_arte.setToolTip("Everything SovNode created" if self._current_lang == "English"
+                                     else "Todo lo que SovNode ha creado")
+            self.btn_arte.clicked.connect(self._abrir_arte)
+            sidebar_layout.addWidget(self.btn_arte)
+        if PLG_P is not None:  # 4-dic: boton de la pantalla Plugins
+            self.btn_plugins = QPushButton("🧩  Plugins")
+            self.btn_plugins.setObjectName("secondaryButton")
+            self.btn_plugins.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.btn_plugins.setToolTip("Kits and skills that extend SovNode" if self._current_lang == "English"
+                                        else "Kits y skills que amplían SovNode")
+            self.btn_plugins.clicked.connect(self._abrir_plugins)
+            sidebar_layout.addWidget(self.btn_plugins)
 
         sidebar_layout.addStretch()
 
@@ -6452,7 +8787,7 @@ class MainWindow(QMainWindow):
         self.btn_donate = QPushButton(tr["btn_donate"])
         self.btn_donate.setObjectName("actionButton")
         self.btn_donate.clicked.connect(
-            lambda: DonationDialog(self._current_lang, self).exec()
+            lambda: self._exec_soft(DonationDialog(self._current_lang, self))
         )
 
         self.btn_config = QPushButton("")
@@ -6479,8 +8814,22 @@ class MainWindow(QMainWindow):
         hb_layout.addWidget(self.btn_toggle_terminal)
 
         content_layout.addWidget(header_bar)
+        # MINIMALISMO: la barra de cabecera (titulo + subtitulo) se oculta; sus controles viven en la
+        # misma fila que las pestanas, y "Apoyar el proyecto" pasa al panel de Ajustes.
+        header_bar.setVisible(False)
+        for _w in (self.header_cost_badge, self.header_status, self.btn_config, self.btn_toggle_terminal):
+            hb_layout.removeWidget(_w)
+            tab_bar_row.addWidget(_w)
+        tab_bar_row.setContentsMargins(12, 8, 12, 4)
+        hb_layout.removeWidget(self.btn_donate)
+        sidebar_layout.addSpacing(8)
+        sidebar_layout.addWidget(self.btn_donate)
+        self.btn_config.setFixedSize(32, 32)
+        self.btn_toggle_terminal.setFixedHeight(28)
+        self._build_settings_and_chats(main_layout, sidebar_scroll, sidebar_layout)
 
         self.chat_scroll = SmartChatScrollArea(self)
+        self.setAcceptDrops(True)  # soltar archivos en CUALQUIER parte de la ventana (ver dropEvent de MainWindow)
         self.chat_scroll.setObjectName("chatScrollArea")
         self.chat_scroll.pinned_state_changed.connect(self._on_pinned_state_changed)
 
@@ -6504,27 +8853,46 @@ class MainWindow(QMainWindow):
         self.chat_layout.addStretch()
         self.chat_scroll.setWidget(self.chat_widget)
         self.chat_scroll.setWidgetResizable(True)
+        self.chat_widget.setMaximumWidth(900)
+        self.chat_scroll.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
 
         content_layout.addWidget(self.chat_scroll, 1)
 
-        scroll_btn_row = QHBoxLayout()
-        scroll_btn_row.setContentsMargins(0, 0, 0, 4)
-        scroll_btn_row.addStretch()
-        self.scroll_to_bottom_btn = QPushButton(tr["jump_to_bottom"])
+        # Botón redondo con flecha (como el de la referencia del usuario). Flota SOBRE el chat, centrado y pegado
+        # justo arriba de la caja de texto (pedido del usuario), en vez de ocupar una fila debajo del chat.
+        self.scroll_to_bottom_btn = QPushButton("\u2193", self.chat_scroll)
+        self.scroll_to_bottom_btn.setToolTip(tr["jump_to_bottom"])
+        self.scroll_to_bottom_btn.setFixedSize(36, 36)
         self.scroll_to_bottom_btn.setObjectName("scrollBottomButton")
         self.scroll_to_bottom_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.scroll_to_bottom_btn.setFixedHeight(28)
         self.scroll_to_bottom_btn.setVisible(False)
         self.scroll_to_bottom_btn.clicked.connect(self._jump_to_bottom)
-        scroll_btn_row.addWidget(self.scroll_to_bottom_btn)
-        scroll_btn_row.addStretch()
-        content_layout.addLayout(scroll_btn_row)
+
+        class _FloatBtnPlacer(QObject):
+            def __init__(self, host, btn):
+                super().__init__(host)
+                self._host, self._btn = host, btn
+                host.installEventFilter(self)
+
+            def place(self):
+                w, h = self._host.width(), self._host.height()
+                self._btn.move(max(0, (w - self._btn.width()) // 2), max(0, h - self._btn.height() - 12))
+                self._btn.raise_()
+
+            def eventFilter(self, obj, ev):
+                if ev.type() in (QEvent.Type.Resize, QEvent.Type.Show):
+                    self.place()
+                return False
+
+        self._scroll_btn_placer = _FloatBtnPlacer(self.chat_scroll, self.scroll_to_bottom_btn)
+        QTimer.singleShot(0, self._scroll_btn_placer.place)
 
         processing_container = QWidget()
         pc_layout = QVBoxLayout(processing_container)
         pc_layout.setContentsMargins(24, 0, 24, 4)
 
         self.processing_label = QLabel("")
+        self.processing_label.setVisible(False)      # pedido: sin el cartel "SovNode is processing... (Ns)"
         self.processing_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.processing_label.setStyleSheet("font-size: 11px; color: #8B92A5;")
 
@@ -6539,46 +8907,26 @@ class MainWindow(QMainWindow):
         outer_preview_layout.setContentsMargins(24, 0, 24, 8)
         outer_preview_layout.setSpacing(0)
 
-        attachment_card = QFrame()
-        attachment_card.setObjectName("attachmentPreviewCard")
-        attach_preview_layout = QHBoxLayout(attachment_card)
-        attach_preview_layout.setContentsMargins(10, 8, 10, 8)
-        attach_preview_layout.setSpacing(8)
+        # Bandeja de adjuntos (varios a la vez): cada adjunto es un
+        # AttachmentChip; la bandeja se despliega con animación de altura.
+        self._attachments: List[Dict[str, Any]] = []
+        self._tray_anim: Optional[QPropertyAnimation] = None
+        self._tray_row = QHBoxLayout()
+        self._tray_row.setContentsMargins(0, 0, 0, 0)
+        self._tray_row.setSpacing(8)
+        self._tray_row.addStretch(1)
+        outer_preview_layout.addLayout(self._tray_row, 1)
 
+        # Widgets heredados (ya no se muestran; se conservan por
+        # compatibilidad con código que aún los referencia).
         self.attachment_thumb_label = QLabel()
-        self.attachment_thumb_label.setFixedSize(40, 40)
-        self.attachment_thumb_label.setScaledContents(True)
-        self.attachment_thumb_label.setStyleSheet("border-radius: 6px;")
-
         self.attachment_type_badge_label = QLabel("")
-        self.attachment_type_badge_label.setObjectName("codeLanguagePill")
-        self.attachment_type_badge_label.setFixedSize(40, 24)
-        self.attachment_type_badge_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.attachment_type_badge_label.setStyleSheet(
-            f"font-size: 10px; font-weight: bold; color: {_ACTIVE_THEME['bg']}; "
-            f"background-color: {_ACTIVE_THEME['accent']}; "
-            "border-radius: 4px; padding: 2px 4px;"
-        )
-        self.attachment_type_badge_label.setVisible(False)
-
         self.attachment_name_label = QLabel("")
         self.attachment_name_label.setStyleSheet(
             f"font-size: 11px; color: {_ACTIVE_THEME['secondary']};"
         )
-
-        self.attachment_remove_btn = QPushButton("✕")
-        self.attachment_remove_btn.setFixedSize(22, 22)
-        self.attachment_remove_btn.setObjectName("secondaryButton")
-        self.attachment_remove_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.attachment_remove_btn = QPushButton("\u2715")
         self.attachment_remove_btn.clicked.connect(self._clear_attachment)
-
-        attach_preview_layout.addWidget(self.attachment_thumb_label)
-        attach_preview_layout.addWidget(self.attachment_type_badge_label)
-        attach_preview_layout.addWidget(self.attachment_name_label)
-        attach_preview_layout.addStretch(1)
-        attach_preview_layout.addWidget(self.attachment_remove_btn)
-        outer_preview_layout.addWidget(attachment_card)
-        outer_preview_layout.addStretch(1)
         self.attachment_preview_container.setVisible(False)
         content_layout.addWidget(self.attachment_preview_container)
 
@@ -6588,10 +8936,26 @@ class MainWindow(QMainWindow):
         input_layout.setSpacing(10)
 
         self.attach_button = QPushButton("")
-        self.attach_button.setFixedSize(48, 48)
+        self.attach_button.setFixedSize(38, 38)
         self.attach_button.setObjectName("secondaryButton")
-        self.attach_button.setToolTip(tr["attach_tooltip"])
-        self.attach_button.clicked.connect(self._open_attach_file_dialog)
+        self.attach_button.setToolTip(self._tip_mas())
+        self.attach_button.clicked.connect(self._mostrar_menu_mas)   # 2-dic: menu "+" (adjuntar archivo / anadir carpeta), como Cowork
+
+        # Boton rapido del workspace (pedido 2026-11-29): mismo interruptor que
+        # "Habilitar herramientas de archivo" de Ajustes (chk_workspace_tools),
+        # a mano junto al "+" -- los dos se mantienen sincronizados.
+        # 2-dic (pedido del usuario: "como Cowork"): ahora es un CHIP con la carpeta activa; clic = menu de carpetas.
+        # Solo se ve si hay carpetas conectadas. El interruptor de "escribir archivos" sigue en el menu y en Ajustes.
+        self.workspace_button = QPushButton("")
+        self.workspace_button.setFixedHeight(38)
+        self.workspace_button.setMaximumWidth(190)
+        self.workspace_button.setObjectName("secondaryButton")
+        self.workspace_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.workspace_button.setIcon(icons.icon("folder", _ACTIVE_THEME["secondary"], 18))
+        self.workspace_button.clicked.connect(self._mostrar_menu_carpetas)
+        self.workspace_button.setVisible(False)
+        self.chk_workspace_tools.toggled.connect(self._sync_workspace_button)
+        self.chk_workspace_tools.toggled.connect(lambda _c: QTimer.singleShot(0, self._actualizar_carpetas_ui))
 
         self.input_field = PromptTextEdit(self)
         self.input_field.setObjectName("inputField")
@@ -6603,13 +8967,13 @@ class MainWindow(QMainWindow):
         self.input_field.text_file_attached.connect(self._on_text_file_attached)
 
         self.mic_button = QPushButton("")
-        self.mic_button.setFixedSize(48, 48)
+        self.mic_button.setFixedSize(38, 38)
         self.mic_button.setObjectName("secondaryButton")
         self.mic_button.setToolTip(tr["mic_tooltip"])
         self.mic_button.clicked.connect(self._toggle_voice_recording)
 
         self.tts_toggle_button = QPushButton("")
-        self.tts_toggle_button.setFixedSize(48, 48)
+        self.tts_toggle_button.setFixedSize(38, 38)
         self.tts_toggle_button.setObjectName("secondaryButton")
         self.tts_toggle_button.setToolTip(tr["tts_toggle_tooltip_off"])
         self.tts_toggle_button.clicked.connect(self._toggle_tts_enabled)
@@ -6617,23 +8981,35 @@ class MainWindow(QMainWindow):
 
         self.stop_button = QPushButton(tr["btn_stop"])
         self.stop_button.setObjectName("stopButton")
-        self.stop_button.setFixedHeight(48)
+        self.stop_button.setFixedHeight(40)
         self.stop_button.setVisible(False)
         self.stop_button.clicked.connect(self._stop_generation)
 
         self.send_button = QPushButton(tr["btn_send"])
         self.send_button.setObjectName("sendButton")
-        self.send_button.setFixedSize(80, 48)
+        self.send_button.setFixedSize(76, 40)
         self.send_button.clicked.connect(self._send_message)
 
         input_layout.addWidget(self.attach_button)
+        # 2-dic (pedido del usuario): sin boton de carpeta junto al chat; las carpetas se ven y manejan en el panel Progreso
         input_layout.addWidget(self.input_field, 1)
         input_layout.addWidget(self.mic_button)
-        input_layout.addWidget(self.tts_toggle_button)
-        input_layout.addWidget(self.stop_button)
-        input_layout.addWidget(self.send_button)
+        # 4-dic (pedido de Stephen): sin el boton de la bocina, y enviar/detener es una flecha DENTRO de la caja, a la derecha
+        self.tts_toggle_button.setVisible(False)
+        self.tts_toggle_button.setParent(input_container)
+        self._boton_en_caja()
+        self._crear_chip_carpeta()
 
-        content_layout.addWidget(input_container)
+        input_container.setMaximumWidth(900)
+        _input_wrap = QWidget()
+        _iw = QHBoxLayout(_input_wrap)
+        _iw.setContentsMargins(0, 0, 0, 0)
+        _iw.addStretch(1)
+        _iw.addWidget(input_container, 12)
+        _iw.addStretch(1)
+        content_layout.addWidget(_input_wrap)
+        self._input_wrap = _input_wrap
+        self._crear_barra_cola(content_layout)
 
         self.terminal_panel = QFrame()
         self.terminal_panel.setObjectName("terminalPanel")
@@ -6656,6 +9032,7 @@ class MainWindow(QMainWindow):
 
         self.metrics_label = QLabel("")
         self.metrics_label.setObjectName("metricsLabel")
+        self.metrics_label.setStyleSheet("color:#E8E8E8;")  # 1-dic: la RAM casi no se leia (heredaba un gris oscuro)
 
         self.stage_metrics_label = QLabel("")
         self.stage_metrics_label.setObjectName("stageMetricsLabel")
@@ -6687,11 +9064,295 @@ class MainWindow(QMainWindow):
         self.terminal_output.setReadOnly(True)
 
         term_layout.addLayout(term_header)
+        self.pasos_proyecto = None
+        if PASOS is not None:
+            with contextlib.suppress(Exception):
+                self.pasos_proyecto = PASOS.PasosProyecto(self.terminal_panel)
+                term_layout.addWidget(self.pasos_proyecto)
         term_layout.addWidget(self.stage_metrics_label)
         term_layout.addWidget(self.terminal_output)
 
         content_layout.addWidget(self.terminal_panel)
-        main_layout.addWidget(content_container, 1)
+        # 4-dic: vistas de la zona derecha (chat / Arte / Plugins), como las secciones de Claude
+        self._vistas = QStackedWidget()
+        self._vistas.setObjectName("vistasPrincipales")
+        self._vistas.addWidget(content_container)
+        self._vista_chat = content_container
+        self._vista_paginas = {}
+        self._vista_actual = "chat"
+        main_layout.addWidget(self._vistas, 1)
+
+    def _boton_en_caja(self) -> None:
+        """Flecha (enviar) y cuadrado (detener) como botones redondos pegados al borde derecho de la caja de texto.
+        El codigo de siempre sigue mostrando/ocultando send_button y stop_button: como estan en el mismo lugar, se ve que
+        la flecha se convierte en cuadrado mientras SovNode trabaja."""
+        f = self.input_field
+        for b in (self.send_button, self.stop_button):
+            b.setParent(f)
+            b.setText("")
+            b.setFixedSize(34, 34)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.send_button.setToolTip("Send" if self._current_lang == "English" else "Enviar")
+        self.stop_button.setToolTip("Stop" if self._current_lang == "English" else "Detener")
+        with contextlib.suppress(Exception):
+            f.setViewportMargins(0, 0, 44, 0)   # el texto no pasa por debajo del boton
+        self._estilo_boton_caja()
+
+        class _Seguir(QObject):
+            def eventFilter(_s, obj, ev):
+                if ev.type() in (QEvent.Type.Resize, QEvent.Type.Show):
+                    self._ubicar_boton_caja()
+                return False
+        self._seguir_caja = _Seguir(f)
+        f.installEventFilter(self._seguir_caja)
+        self._ubicar_boton_caja()
+
+    def _ubicar_boton_caja(self) -> None:
+        f = self.input_field
+        x, y = f.width() - 34 - 8, f.height() - 34 - 8
+        dos = self.send_button.isVisibleTo(f) and self.stop_button.isVisibleTo(f)   # trabajando y con texto: flecha + cuadrado
+        self.stop_button.move(max(0, x), max(0, y))
+        self.send_button.move(max(0, x - (40 if dos else 0)), max(0, y))
+        for b in (self.send_button, self.stop_button):
+            b.raise_()
+        chip = getattr(self, "_chip_carpeta", None)
+        if chip is not None:
+            chip.move(10, f.height() - chip.height() - 12)
+            chip.raise_()
+        self._margenes_caja(dos)
+
+    def _margenes_caja(self, dos: bool = False) -> None:
+        """5-dic: el texto no pasa por debajo de la flecha (derecha) ni del chip de carpeta (fila de abajo)."""
+        f = self.input_field
+        chip = getattr(self, "_chip_carpeta", None)
+        abajo = 34 if (chip is not None and not chip.isHidden()) else 0
+        der = 84 if dos else 44
+        clave = (der, abajo)
+        if getattr(self, "_margenes_actuales", None) == clave:
+            return
+        self._margenes_actuales = clave
+        with contextlib.suppress(Exception):
+            f.setViewportMargins(0, 0, der, abajo)
+        f._margen_abajo = abajo
+        with contextlib.suppress(Exception):
+            f._adjust_height()
+
+    def _crear_chip_carpeta(self) -> None:
+        """5-dic: la carpeta que usa ESTE chat, dentro de la caja (abajo a la izquierda), como en Cowork. Clic = menu de carpetas."""
+        b = QPushButton("", self.input_field)
+        b.setObjectName("chipCarpetaCaja")
+        b.setCursor(Qt.CursorShape.PointingHandCursor)
+        b.setFixedHeight(26)
+        b.setMaximumWidth(260)
+        b.clicked.connect(lambda: self._menu_carpetas_en(b))
+        b.hide()
+        self._chip_carpeta = b
+        self.input_field.textChanged.connect(self._flecha_mientras_trabaja)
+
+    def _pintar_chip_carpeta(self) -> None:
+        b = getattr(self, "_chip_carpeta", None)
+        if b is None:
+            return
+        act = self._carpeta_activa()
+        if not act:
+            b.hide()
+            self._ubicar_boton_caja()
+            return
+        en = self._es_en()
+        on = bool(getattr(self, "chk_workspace_tools", None) and self.chk_workspace_tools.isChecked())
+        nombre = os.path.basename(os.path.normpath(act)) or act
+        n = len(self._lista_carpetas())
+        t = _ACTIVE_THEME
+        sec, txt, acc, brd = t.get("secondary", "#8E8E8E"), t.get("text", "#E8E8E8"), t.get("accent", "#2EC5E0"), t.get("border", "#2A2A2A")
+        b.setIcon(icons.icon("folder", acc if on else sec, 14))
+        b.setIconSize(QSize(14, 14))
+        extra = (" +%d" % (n - 1)) if n > 1 else ""
+        estado = "" if on else (" · read only" if en else " · sin escribir")
+        b.setText(" " + b.fontMetrics().elidedText(nombre, Qt.TextElideMode.ElideMiddle, 150) + extra + estado)
+        b.setToolTip(act + "\n" + (
+            ("New files are written here. Click to change folder." if on else "Writing files is OFF: code goes to the chat. Click to change.")
+            if en else
+            ("Los archivos nuevos se escriben aquí. Clic para cambiar de carpeta." if on else "Escribir archivos está APAGADO: el código sale en el chat. Clic para cambiar.")))
+        b.setStyleSheet(
+            "QPushButton#chipCarpetaCaja { background: transparent; color: %s; border: 1px solid %s; border-radius: 13px;"
+            " padding: 0 10px; font-size: 12px; text-align: left; }"
+            "QPushButton#chipCarpetaCaja:hover { color: %s; border-color: %s; }" % (sec if not on else txt, brd, txt, acc))
+        b.adjustSize()
+        b.setFixedHeight(26)
+        b.show()
+        self._ubicar_boton_caja()
+
+    def _menu_carpetas_en(self, boton) -> None:
+        en = self._es_en()
+        m = self._menu_base()
+        self._agregar_opciones_carpetas(m)
+        m.addSeparator()
+        m.addAction(icons.icon("folder", _ACTIVE_THEME.get("secondary", "#8E8E8E"), 16), "Add folder…" if en else "Añadir carpeta…",
+                    self._anadir_carpeta_y_mostrar)
+        m.exec(boton.mapToGlobal(QPoint(0, -m.sizeHint().height() - 6)))
+
+    def _flecha_mientras_trabaja(self) -> None:
+        """Trabajando: si hay texto aparece la flecha junto al cuadrado (enviar = poner en cola)."""
+        if not getattr(self, "_is_processing_turn", False):
+            return
+        hay = bool(self.input_field.toPlainText().strip() or getattr(self, "_attachments", None))
+        if self.send_button.isVisibleTo(self.input_field) != hay:
+            self.send_button.setVisible(hay)
+            self.send_button.setToolTip(("Queue: sent when SovNode finishes" if self._es_en()
+                                         else "En cola: se envía cuando SovNode termine") if hay else "")
+        self._ubicar_boton_caja()
+
+    # ---------------------------------------------------------------- cola
+    def _crear_barra_cola(self, content_layout) -> None:
+        self._cola = []
+        bar = QFrame()
+        bar.setObjectName("barraCola")
+        lay = QHBoxLayout(bar)
+        lay.setContentsMargins(14, 6, 8, 6)
+        lay.setSpacing(8)
+        self._cola_lbl = QLabel("")
+        self._cola_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        self._cola_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        lay.addWidget(self._cola_lbl, 1)
+        self._cola_btn = QPushButton("✕")
+        self._cola_btn.setObjectName("barraColaQuitar")
+        self._cola_btn.setFixedSize(24, 24)
+        self._cola_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._cola_btn.clicked.connect(self._cola_a_la_caja)
+        lay.addWidget(self._cola_btn)
+        bar.setMaximumWidth(860)
+        wrap = QWidget()
+        wl = QHBoxLayout(wrap)
+        wl.setContentsMargins(24, 0, 24, 2)
+        wl.addStretch(1)
+        wl.addWidget(bar, 12)
+        wl.addStretch(1)
+        wrap.hide()
+        self._cola_wrap = wrap
+        self._cola_bar = bar
+        content_layout.insertWidget(content_layout.indexOf(self._input_wrap), wrap)
+
+    def _pintar_cola(self) -> None:
+        wrap = getattr(self, "_cola_wrap", None)
+        if wrap is None:
+            return
+        cola = getattr(self, "_cola", [])
+        if not cola:
+            wrap.hide()
+            return
+        with contextlib.suppress(Exception):   # justo ENCIMA de la caja, este donde este (inicio o chat)
+            lay = self._input_wrap.parentWidget().layout()
+            i = lay.indexOf(self._input_wrap)
+            if i >= 0 and lay.indexOf(wrap) != i - 1:
+                lay.insertWidget(i, wrap)
+        en = self._es_en()
+        t = _ACTIVE_THEME
+        prim = cola[0]["texto"] or ", ".join(a.get("name", "") for a in cola[0]["adjuntos"])
+        prim = " ".join(prim.split())
+        prim = prim if len(prim) <= 70 else prim[:69] + "…"
+        n = len(cola)
+        txt = (("Queued (%d): “%s” · sent when SovNode finishes" if en else "En cola (%d): «%s» · se envía cuando SovNode termine") % (n, prim)) if n > 1 else \
+              (("Queued: “%s” · sent when SovNode finishes" if en else "En cola: «%s» · se envía cuando SovNode termine") % prim)
+        self._cola_lbl.setText(txt)
+        self._cola_lbl.setToolTip("\n\n".join(c["texto"] for c in cola if c["texto"]))
+        self._cola_btn.setToolTip("Take it out of the queue (back to the box)" if en else "Sacar de la cola (vuelve a la caja)")
+        self._cola_bar.setStyleSheet(
+            "QFrame#barraCola { background: %s; border: 1px solid %s; border-radius: 12px; }"
+            "QFrame#barraCola QLabel { color: %s; font-size: 12px; background: transparent; }"
+            "QPushButton#barraColaQuitar { background: transparent; color: %s; border: none; border-radius: 12px; }"
+            "QPushButton#barraColaQuitar:hover { color: %s; }"
+            % (t.get("input", "#212121"), t.get("border", "#2A2A2A"), t.get("secondary", "#8E8E8E"), t.get("secondary", "#8E8E8E"), t.get("text", "#E8E8E8")))
+        wrap.show()
+
+    def _encolar(self) -> None:
+        texto = self.input_field.toPlainText().strip()
+        adj = [{k: v for k, v in a.items() if k != "chip"} for a in getattr(self, "_attachments", [])]
+        if not texto and not adj:
+            return
+        if not hasattr(self, "_cola"):
+            self._cola = []
+        self._cola.append({"texto": texto, "adjuntos": adj})
+        self.input_field.clear()
+        self._clear_attachment()
+        self._pintar_cola()
+        self._flecha_mientras_trabaja()
+        self._terminal_log(("Message queued: it will be sent when this turn ends." if self._es_en()
+                            else "Mensaje en cola: se envía cuando termine este turno."), "info")
+
+    def _enviar_siguiente_en_cola(self) -> None:
+        if getattr(self, "_is_processing_turn", False) or not getattr(self, "_cola", None):
+            return
+        item = self._cola.pop(0)
+        # lo que el usuario este escribiendo AHORA no se pisa: se guarda y vuelve a la caja despues
+        borrador = self.input_field.toPlainText()
+        adj_borrador = list(getattr(self, "_attachments", []))
+        self._attachments = [dict(a, chip=None) for a in item["adjuntos"]]
+        self._sync_attachment_state()
+        self.input_field.blockSignals(True)
+        self.input_field.setPlainText(item["texto"])
+        self.input_field.blockSignals(False)
+        self._aclar_saltar = True   # ya lo decidio al encolarlo: sin preguntas de aclaracion
+        try:
+            self._send_message()
+        finally:
+            enviado = getattr(self, "_is_processing_turn", False)
+            if not enviado:   # no salio (falta la clave, etc.): vuelve al frente de la cola
+                self._cola.insert(0, item)
+                self._aclar_saltar = False
+            self._attachments = adj_borrador
+            self._sync_attachment_state()
+            if adj_borrador:
+                self.attachment_preview_container.setVisible(True)
+            self.input_field.setPlainText(borrador)
+            self._pintar_cola()
+            if enviado:
+                self._flecha_mientras_trabaja()
+
+    def _cola_a_la_caja(self) -> None:
+        """Detener o la ✕ de la barra: lo que estaba en cola vuelve a la caja para editarlo o enviarlo."""
+        cola = getattr(self, "_cola", None)
+        if not cola:
+            self._pintar_cola()
+            return
+        textos = [c["texto"] for c in cola if c["texto"]]
+        actual = self.input_field.toPlainText().strip()
+        if actual:
+            textos.append(actual)
+        for c in cola:
+            for a in c["adjuntos"]:
+                with contextlib.suppress(Exception):
+                    if a.get("kind") == "image":
+                        self._attach_image_from_source(a["path"])
+                    else:
+                        self._add_attachment(a.get("kind", "file"), a["path"], a.get("name", os.path.basename(a["path"])),
+                                             content=a.get("content"), badge=Path(a["path"]).suffix.lstrip(".").upper() or "TXT")
+        self._cola = []
+        self.input_field.setPlainText("\n\n".join(textos))
+        with contextlib.suppress(Exception):
+            c_ = self.input_field.textCursor()
+            c_.movePosition(c_.MoveOperation.End)
+            self.input_field.setTextCursor(c_)
+            self.input_field.setFocus()
+        self._pintar_cola()
+
+    def _estilo_boton_caja(self) -> None:
+        try:
+            import ajustes_ui as _AJ
+        except Exception:
+            return
+        t = _ACTIVE_THEME
+        acc, bg, fg, border = t.get("accent", "#2EC5E0"), t.get("bg", "#171717"), t.get("text", "#E8E8E8"), t.get("border", "#2A2A2A")
+        self.send_button.setIcon(_AJ.icono("flecha", bg, 18))
+        self.send_button.setIconSize(QSize(18, 18))
+        self.send_button.setStyleSheet(
+            "QPushButton { background: %s; border: none; border-radius: 17px; padding: 0; }"
+            "QPushButton:hover { background: %s; }"
+            "QPushButton:disabled { background: %s; }" % (acc, fg, border))
+        self.stop_button.setIcon(_AJ.icono("cuadro", bg, 18))
+        self.stop_button.setIconSize(QSize(18, 18))
+        self.stop_button.setStyleSheet(
+            "QPushButton { background: %s; border: none; border-radius: 17px; padding: 0; }"
+            "QPushButton:hover { background: %s; }" % (fg, acc))
 
     def _on_workspace_tools_toggled(self, checked: bool) -> None:
         """
@@ -6749,6 +9410,211 @@ class MainWindow(QMainWindow):
             else tr["log_workspace_tools_disabled"],
             "info",
         )
+
+    def _on_small_model_toggled(self, checked: bool) -> None:
+        self.orchestrator.small_model_enabled = bool(checked)
+        QSettings("SovNode", "SovNode").setValue("cloud/small_model_enabled", bool(checked))
+
+    def _on_workspace_button_toggled(self, checked: bool) -> None:
+        """Boton de la barra de entrada -> mismo interruptor de Ajustes."""
+        if self.chk_workspace_tools.isChecked() != bool(checked):
+            self.chk_workspace_tools.setChecked(bool(checked))
+
+    def _sync_workspace_button(self, checked: bool) -> None:
+        """Ajustes -> chip de carpeta (2-dic: el chip muestra si los archivos se escriben en la carpeta activa)."""
+        with contextlib.suppress(Exception):
+            self._actualizar_carpetas_ui()
+
+    # ------------------------------------------------------------------ 2-dic: "+" y carpetas como en Cowork
+    def _es_en(self) -> bool:
+        return getattr(self, "_current_lang", "Español") == "English"
+
+    def _tip_mas(self) -> str:
+        return "Attach a file or add a folder" if self._es_en() else "Adjuntar un archivo o añadir una carpeta"
+
+    def _lista_carpetas(self) -> List[str]:
+        wl = getattr(self, "workspaces_list", None)
+        return [wl.item(i).text() for i in range(wl.count())] if wl is not None else []
+
+    def _carpeta_activa(self) -> str:
+        """La carpeta donde se escriben los archivos nuevos: la marcada como activa (QSettings) o, si no hay, la ultima anadida."""
+        cs = self._lista_carpetas()
+        if not cs:
+            return ""
+        a = str(QSettings("SovNode", "SovNode").value("workspace/activa", "", type=str) or "")
+        na = os.path.normcase(os.path.normpath(a)) if a else ""
+        for c in cs:
+            if os.path.normcase(os.path.normpath(c)) == na:
+                return c
+        return cs[-1]
+
+    def _activar_carpeta(self, carpeta: str) -> None:
+        QSettings("SovNode", "SovNode").setValue("workspace/activa", str(carpeta))
+        self._sync_tool_sandbox_root()
+
+    def _quitar_carpeta_activa(self) -> None:
+        self._quitar_carpeta(self._carpeta_activa())
+
+    def _quitar_carpeta(self, carpeta: str) -> None:
+        if os.environ.get("SOVNODE_CARPETAS_POR_CHAT", "1") != "0":   # 4-dic: solo de este chat
+            self._aplicar_carpetas([c for c in self._lista_carpetas() if c != carpeta], "")
+            return
+        for i in range(self.workspaces_list.count()):
+            if self.workspaces_list.item(i).text() == carpeta:
+                self.workspaces_list.setCurrentRow(i)
+                self._on_remove_workspace_clicked()
+                return
+
+    def _anadir_carpeta_y_mostrar(self) -> None:
+        """"+" > Anadir carpeta: elige la carpeta y abre el panel Progreso, donde se ve en "Usado en esta sesion"."""
+        antes = len(self._lista_carpetas())
+        self._on_add_workspace_clicked()
+        if len(self._lista_carpetas()) > antes and getattr(self, "panel_progreso", None) is not None:
+            QTimer.singleShot(150, lambda: self.panel_progreso.mostrar_bajo(self.boton_progreso))
+
+    def _agregar_opciones_carpetas(self, m: "QMenu") -> None:
+        en = self._es_en()
+        cs = self._lista_carpetas()
+        act = self._carpeta_activa()
+        if cs:
+            m.addSection("Folders (new files go to the checked one)" if en else "Carpetas (los archivos nuevos van a la marcada)")
+            for c in cs:
+                a = m.addAction(os.path.basename(os.path.normpath(c)) or c)
+                a.setCheckable(True)
+                a.setChecked(c == act)
+                a.setToolTip(c)
+                a.triggered.connect(lambda _=False, c=c: self._activar_carpeta(c))
+            m.addAction("Remove the active folder" if en else "Quitar la carpeta activa", self._quitar_carpeta_activa)
+        m.addSeparator()
+        w = m.addAction("Write files in the folder (workspace mode)" if en else "Escribir archivos en la carpeta (modo workspace)")
+        w.setCheckable(True)
+        w.setChecked(self.chk_workspace_tools.isChecked())
+        w.toggled.connect(self.chk_workspace_tools.setChecked)
+
+    def _recientes(self) -> List[str]:
+        vistos, out = set(), []
+        fuentes = list(getattr(self, "_carpetas_recientes", []))
+        for s_ in getattr(self, "_chat_sessions", []):
+            fuentes += list(s_.get("carpetas", []))
+        for c in reversed(fuentes):
+            k = os.path.normcase(os.path.normpath(c))
+            if c and k not in vistos and os.path.isdir(c):
+                vistos.add(k)
+                out.append(c)
+        return out
+
+    def _abrir_carpeta_reciente(self, carpeta: str) -> None:
+        self._aplicar_carpetas(self._lista_carpetas() + [carpeta], carpeta)
+        if not self.chk_workspace_tools.isChecked():
+            self.chk_workspace_tools.setChecked(True)
+        self._terminal_log(("Folder opened in this chat: %s" if self._current_lang == "English" else "Carpeta abierta en este chat: %s") % carpeta, "ok")
+
+    def _menu_base(self) -> "QMenu":
+        m = QMenu(self)
+        m.setToolTipsVisible(True)
+        return m
+
+    def _mostrar_menu_mas(self) -> None:
+        en = self._es_en()
+        m = self._menu_base()
+        neutral = _ACTIVE_THEME.get("secondary", "#8E8E8E")
+        m.addAction(icons.icon("attach", neutral, 16), "Attach file…" if en else "Adjuntar archivo…", self._open_attach_file_dialog)
+        m.addAction(icons.icon("folder", neutral, 16), "Add folder…" if en else "Añadir carpeta…", self._anadir_carpeta_y_mostrar)
+        _ya = {os.path.normcase(os.path.normpath(c)) for c in self._lista_carpetas()}
+        _rec = [c for c in self._recientes() if os.path.normcase(os.path.normpath(c)) not in _ya]
+        if _rec:   # 4-dic: abrir en ESTE chat una carpeta usada antes
+            sub = m.addMenu(icons.icon("folder", neutral, 16), "Recent folders" if en else "Carpetas recientes")
+            for c in _rec[:8]:
+                a = sub.addAction(os.path.basename(os.path.normpath(c)) or c)
+                a.setToolTip(c)
+                a.triggered.connect(lambda _=False, c=c: self._abrir_carpeta_reciente(c))
+        b = self.attach_button
+        m.exec(b.mapToGlobal(QPoint(0, -m.sizeHint().height() - 6)))
+
+    def _mostrar_menu_carpetas(self) -> None:
+        en = self._es_en()
+        m = self._menu_base()
+        self._agregar_opciones_carpetas(m)
+        m.addSeparator()
+        m.addAction(icons.icon("folder", _ACTIVE_THEME.get("secondary", "#8E8E8E"), 16), "Add folder…" if en else "Añadir carpeta…", self._on_add_workspace_clicked)
+        b = self.workspace_button
+        m.exec(b.mapToGlobal(QPoint(0, -m.sizeHint().height() - 6)))
+
+    def _actualizar_carpetas_ui(self) -> None:
+        """Chip de carpeta junto al chat + lista de carpetas del panel Progreso."""
+        en = self._es_en()
+        act = self._carpeta_activa()
+        on = bool(getattr(self, "chk_workspace_tools", None) and self.chk_workspace_tools.isChecked())
+        b = getattr(self, "workspace_button", None)
+        if b is not None:
+            b.setVisible(False)   # 2-dic: ya no se usa el chip (pedido del usuario)
+        if False:
+            if act:
+                nombre = os.path.basename(os.path.normpath(act)) or act
+                fm = b.fontMetrics()
+                b.setText(" " + fm.elidedText(nombre, Qt.TextElideMode.ElideMiddle, 140))
+                b.setToolTip((act + "\n" + ("New files are written here. Click to change folder." if on else "Workspace mode is OFF: files are not written. Click to turn it on.")) if en
+                             else (act + "\n" + ("Los archivos nuevos se escriben aquí. Clic para cambiar de carpeta." if on else "Modo workspace APAGADO: no se escriben archivos. Clic para encenderlo.")))
+                acc = _ACTIVE_THEME.get("accent", "#2EC5E0")
+                b.setStyleSheet(("QPushButton { border: 1px solid %s; padding: 0 10px; }" % acc) if on else "QPushButton { padding: 0 10px; }")
+                b.setVisible(True)
+            else:
+                b.setVisible(False)
+        pan = getattr(self, "panel_progreso", None)
+        if pan is not None:
+            pan.set_carpetas(self._lista_carpetas(), act, on)
+        with contextlib.suppress(Exception):
+            self._pintar_chip_carpeta()   # 5-dic: chip dentro de la caja
+
+    # ------------------------------------------------------------------ 2-dic: panel "Progreso"
+    def _crear_progreso(self) -> None:
+        if PROG is None or not hasattr(self, "title_bar"):
+            return
+        self.boton_progreso = PROG.BotonProgreso(self.title_bar, self._current_lang)
+        lay = self.title_bar.layout()
+        i = lay.indexOf(self.title_bar.btn_min)
+        lay.insertWidget(i, self.boton_progreso)
+        lay.insertSpacing(i + 1, 8)
+        self.panel_progreso = PROG.PanelProgreso(self, self._current_lang)
+        self.panel_progreso.cambio.connect(self.boton_progreso.set_numero)
+        self.panel_progreso.fuente_pasos = self._pasos_para_progreso
+        self.panel_progreso.activar_carpeta.connect(self._activar_carpeta)
+        self.panel_progreso.quitar_carpeta.connect(self._quitar_carpeta)
+        self.panel_progreso.anadir_carpeta.connect(lambda: QTimer.singleShot(0, self._anadir_carpeta_y_mostrar))
+        self.panel_progreso.modo_workspace.connect(self.chk_workspace_tools.setChecked)
+        self.boton_progreso.clicked.connect(lambda: self.panel_progreso.alternar(self.boton_progreso))
+        self.boton_progreso.apply_theme(_ACTIVE_THEME)
+        self.panel_progreso.apply_theme(_ACTIVE_THEME)
+        if SEV is not None:
+            self._puente_eventos = PROG.PuenteEventos(self)
+            self._puente_eventos.evento.connect(self._on_evento_sesion)
+            SEV.escuchar(self._puente_eventos.emitir)
+        self._actualizar_carpetas_ui()
+
+    def _on_evento_sesion(self, tipo: str, datos: object) -> None:
+        pan = getattr(self, "panel_progreso", None)
+        if pan is None or not isinstance(datos, dict):
+            return
+        if tipo == "archivo":
+            r = str(datos.get("ruta") or "")
+            if r and not os.path.basename(r).startswith(".sovnode_check_"):
+                pan.agregar_salida(r, str(datos.get("accion") or "escrito"))
+        elif tipo == "busqueda":
+            pan.agregar_busqueda(str(datos.get("consulta") or ""))
+
+    def _pasos_para_progreso(self):
+        """Pasos en vivo del pedido actual (los mismos de la terminal) en formato del panel: [(estado, nombre, detalle)]."""
+        pp = getattr(self, "pasos_proyecto", None)
+        if pp is None or PASOS is None or pp.isHidden():
+            return None
+        out = []
+        for p in PASOS.PASOS:
+            d = pp.estado.get(p, {})
+            det = str(d.get("d") or "")
+            if d.get("e") == "act" and d.get("t0"):
+                det = (det + " · " if det else "") + "%ds" % int(max(0, time.time() - d["t0"]))
+            out.append((str(d.get("e") or "pend"), pp._n(p), det))
+        return out
 
     def _on_run_cmd_toggled(self, checked: bool) -> None:
         """
@@ -6835,6 +9701,8 @@ class MainWindow(QMainWindow):
         """
         settings = QSettings("SovNode", "SovNode")
         enabled = settings.value("cloud/enabled", False, type=bool)
+        if not SHOW_LOCAL:
+            enabled = True          # modo local oculto: el motor es siempre la nube
         provider = settings.value(
             "cloud/provider", self.orchestrator.CLOUD_PROVIDER_ANTHROPIC, type=str
         )
@@ -6898,7 +9766,16 @@ class MainWindow(QMainWindow):
         self.chk_workspace_tools.blockSignals(True)
         self.chk_workspace_tools.setChecked(bool(workspace_tools_enabled))
         self.chk_workspace_tools.blockSignals(False)
+        if hasattr(self, "workspace_button"):
+            self._sync_workspace_button(bool(workspace_tools_enabled))
+        _sm = settings.value("cloud/small_model_enabled", False, type=bool)
+        self.chk_small_model.blockSignals(True)
+        self.chk_small_model.setChecked(bool(_sm))
+        self.chk_small_model.blockSignals(False)
+        self.orchestrator.small_model_enabled = bool(_sm)
         self.orchestrator.workspace_tools_enabled = bool(workspace_tools_enabled)
+        global _WS_ROOT_FN
+        _WS_ROOT_FN = lambda: self.orchestrator.tools.sandbox.root_dir
 
         # BLINDAJE (2026-09-17): restaura el interruptor INDEPENDIENTE de
         # run_cmd -- ver `_on_run_cmd_toggled`. Default False, mismo
@@ -6928,12 +9805,21 @@ class MainWindow(QMainWindow):
         # el resto de los widgets de esta sección.
         self.cloud_provider_label.setVisible(is_cloud)
         self.combo_cloud_provider.setVisible(is_cloud)
-        self.cloud_model_label.setVisible(is_cloud)
+        self.cloud_model_label.setVisible(False)
         self.cloud_model_input.setVisible(is_cloud)
+        _show_loc = (not is_cloud) and SHOW_LOCAL
+        if hasattr(self, "_local_model_badge"):
+            self._local_model_badge.setVisible(_show_loc)
+        if hasattr(self, "combo_local_model"):
+            self.combo_local_model.setVisible(_show_loc)
+        if hasattr(self, "local_models_card"):
+            self.local_models_card.setVisible(_show_loc)
+        if hasattr(self, "combo_engine"):
+            self.combo_engine.setVisible(SHOW_LOCAL)
         self.cloud_key_input.setVisible(is_cloud)
         self.btn_test_cloud_key.setVisible(is_cloud)
         self.btn_forget_cloud_key.setVisible(is_cloud)
-        self.cloud_budget_label.setVisible(is_cloud)
+        self.cloud_budget_label.setVisible(False)
         self.combo_cloud_budget.setVisible(is_cloud)
         if hasattr(self, "header_cost_badge"):
             self.header_cost_badge.setVisible(is_cloud)
@@ -6948,6 +9834,61 @@ class MainWindow(QMainWindow):
         tr = I18N[self._current_lang]
         engine_name = tr["engine_cloud"] if is_cloud else tr["engine_local"]
         self._terminal_log(tr["log_engine_changed"].format(engine_name), "info")
+        if not is_cloud:
+            self._refresh_local_models()
+
+    def _refresh_local_models(self) -> None:
+        """Pide a Ollama la lista de modelos instalados (en un hilo: no congela la interfaz)."""
+        import threading
+
+        def work():
+            try:
+                from model_profile import list_ollama_models
+                names = list_ollama_models()
+            except Exception:
+                names = []
+            try:
+                self.local_models_ready.emit(names)
+            except Exception:
+                pass
+        threading.Thread(target=work, daemon=True).start()
+
+    def _fill_local_models(self, names) -> None:
+        cb = getattr(self, "combo_local_model", None)
+        if cb is None:
+            return
+        saved = QSettings("SovNode", "SovNode").value("local/model", "", type=str)
+        current = saved or getattr(self.orchestrator, "general_model", "")
+        items = list(names)
+        if current and current not in items:
+            items.insert(0, current)
+        cb.blockSignals(True)
+        cb.clear()
+        for n in items:
+            cb.addItem(n, n)
+        i = cb.findData(current)
+        if i >= 0:
+            cb.setCurrentIndex(i)
+        cb.blockSignals(False)
+        if saved and (not names or saved in names):
+            self.orchestrator.set_local_model(saved)
+
+    def _on_local_roles_changed(self, roles: dict) -> None:
+        qs = QSettings("SovNode", "SovNode")
+        for k in ("selector", "reader", "editor"):
+            qs.setValue("local/roles/" + k, roles.get(k, ""))
+        self.orchestrator.set_local_roles(roles)
+        self._terminal_log("Modelo por tarea: %s" % (", ".join("%s=%s" % kv for kv in roles.items()) or "todos iguales al principal"), "info")
+
+    def _on_local_model_chosen(self, _index: int) -> None:
+        name = self.combo_local_model.currentData()
+        if not name:
+            return
+        QSettings("SovNode", "SovNode").setValue("local/model", name)
+        if self.orchestrator.set_local_model(name):
+            prof = self.orchestrator.get_local_profile()
+            extra = " (compacto)" if (prof is not None and prof.compact) else ""
+            self._terminal_log("Modelo local: %s%s" % (name, extra), "info")
 
     def _on_cloud_provider_changed(self, _index: int) -> None:
         """
@@ -6994,6 +9935,7 @@ class MainWindow(QMainWindow):
             tr["log_cloud_provider_changed"].format(self.combo_cloud_provider.currentText()),
             "info",
         )
+        self._refresh_cloud_model_list()
 
     def _on_cloud_budget_changed(self, _index: int) -> None:
         cents = self.combo_cloud_budget.currentData()
@@ -7031,6 +9973,53 @@ class MainWindow(QMainWindow):
         self.orchestrator.set_cloud_backend(
             self.orchestrator.cloud_backend_enabled, api_key=(api_key or None)
         )
+
+    def _populate_cloud_models(self, ids, current: str = "") -> None:
+        cur = (current or self.cloud_model_input.text()).strip()
+        lst = list(ids)
+        if cur and cur not in lst:
+            lst.insert(0, cur)
+        self.cloud_model_input.blockSignals(True)
+        self.cloud_model_input.clear()
+        self.cloud_model_input.addItems(lst)
+        if cur:
+            self.cloud_model_input.setCurrentIndex(max(0, self.cloud_model_input.findText(cur)))
+        self.cloud_model_input.blockSignals(False)
+
+    def _fallback_cloud_models(self, provider: str) -> list:
+        try:
+            Orc = type(self.orchestrator)
+            table = Orc.GEMINI_PRICING_USD_PER_MTOK if provider == "gemini" else Orc.CLOUD_PRICING_USD_PER_MTOK
+            ids = [k for k in table.keys() if isinstance(k, str)]
+            return sorted(ids, key=lambda m: (cloud_models._version_key(m), m), reverse=True)
+        except Exception:
+            return []
+
+    def _refresh_cloud_model_list(self) -> None:
+        """Lista de modelos del proveedor activo: primero la de respaldo (precios conocidos), luego la real de la API si hay key."""
+        try:
+            provider = (self.combo_cloud_provider.currentData() or "anthropic")
+            self._populate_cloud_models(self._fallback_cloud_models(provider))
+            api_key = self.cloud_key_input.text().strip()
+            if not api_key:
+                return
+            workers = [w for w in getattr(self, "_model_list_workers", []) if w.isRunning()]
+            worker = ModelListWorker(provider, api_key)
+            worker.loaded.connect(self._on_cloud_model_list_loaded)
+            workers.append(worker)
+            self._model_list_workers = workers
+            worker.start()
+        except Exception:
+            pass
+
+    def _on_cloud_model_list_loaded(self, provider: str, ids: list) -> None:
+        try:
+            if not ids or provider != (self.combo_cloud_provider.currentData() or "anthropic"):
+                return
+            current = self.cloud_model_input.text().strip()
+            self._populate_cloud_models(ids, current)
+        except Exception:
+            pass
 
     def _on_cloud_model_edited(self) -> None:
         """
@@ -7132,6 +10121,7 @@ class MainWindow(QMainWindow):
             self._terminal_log(
                 tr["cloud_test_ok"].format(self.orchestrator.cloud_model_id), "ok"
             )
+            self._refresh_cloud_model_list()
         else:
             self._terminal_log(tr["cloud_test_fail"].format(detail), "error")
 
@@ -7152,8 +10142,34 @@ class MainWindow(QMainWindow):
             )
         )
 
+    def _retranslate_chat_panel(self) -> None:
+        w = getattr(self, "_chat_panel_widgets", None)
+        if not w:
+            return
+        en = self._current_lang == "English"
+        btn_new, search, lbl, btn_set, cats, dlg = w
+        btn_new.setText("＋  Create" if en else "＋  Crear")
+        search.setPlaceholderText("Search chats…" if en else "Buscar chats…")
+        lbl.setText("Recent" if en else "Recientes")
+        btn_set.setText("  Settings" if en else "  Ajustes")
+        dlg.setWindowTitle("Settings" if en else "Ajustes")
+        names = ["Appearance", "Engine", "Workspace", "Voice", "Export & support"] if en else ["Apariencia", "Motor", "Workspace", "Voz", "Exportar y apoyo"]
+        if getattr(self, "_aj_activo", False):   # 4-dic: nombres del diseño nuevo de Ajustes
+            names = ["Appearance", "Model", "Folders", "Voice", "Export & support"] if en else ["Apariencia", "Modelo", "Carpetas", "Voz", "Exportar y apoyo"]
+        for i, n in enumerate(names):
+            if i < cats.count():
+                cats.item(i).setText(n)
+
     def _on_lang_changed(self, lang_name: str) -> None:
         self._current_lang = lang_name
+        if LF is not None:
+            LF.poner_idioma(lang_name)
+        QTimer.singleShot(0, self._retranslate_chat_panel)
+        with contextlib.suppress(Exception):   # 2-dic: panel Progreso y chip de carpeta
+            if getattr(self, "panel_progreso", None) is not None:
+                self.panel_progreso.set_idioma(lang_name)
+                self.boton_progreso.set_idioma(lang_name)
+            self._actualizar_carpetas_ui()
         # BLINDAJE (2026-09-19, patch_qt73 -- ver el BLINDAJE en
         # `__init__` junto a la carga de `ui/language`): persiste la
         # elección ACÁ, en el único lugar donde el usuario de verdad
@@ -7165,8 +10181,10 @@ class MainWindow(QMainWindow):
         tr = I18N[lang_name]
 
         self.input_field.setPlaceholderText(tr["placeholder"])
-        self.send_button.setText(tr["btn_send"])
-        self.stop_button.setText(tr["btn_stop"])
+        self.send_button.setText("")
+        self.stop_button.setText("")
+        self.send_button.setToolTip("Send" if self._current_lang == "English" else "Enviar")
+        self.stop_button.setToolTip("Stop" if self._current_lang == "English" else "Detener")
         self.btn_new_chat.setToolTip(tr["btn_new_chat_tooltip"])
         self.btn_config.setToolTip(tr["btn_config_tooltip"])
         self.btn_export.setText(tr["btn_export"])
@@ -7216,7 +10234,7 @@ class MainWindow(QMainWindow):
                 close_btn.setToolTip(tr["tab_close_tooltip"])
         self.header_title_label.setText(tr["header_title"])
         self.header_subtitle_label.setText(tr["header_subtitle"])
-        self.scroll_to_bottom_btn.setText(tr["jump_to_bottom"])
+        self.scroll_to_bottom_btn.setToolTip(tr["jump_to_bottom"])
 
         self.theme_title_label.setText(tr["theme_title"])
         self.lang_title_label.setText(tr["lang_title"])
@@ -7244,17 +10262,17 @@ class MainWindow(QMainWindow):
         if hasattr(self, "btn_remove_workspace"):
             self.btn_remove_workspace.setText(tr["btn_remove_workspace"])
         if hasattr(self, "chk_workspace_tools"):
-            self.chk_workspace_tools.setText(tr["workspace_tools_toggle"])
+            self.chk_workspace_tools.setText("" if getattr(self, "_aj_activo", False) else tr["workspace_tools_toggle"])
             self.chk_workspace_tools.setToolTip(tr["workspace_tools_toggle_tooltip"])
         if hasattr(self, "chk_run_cmd"):
-            self.chk_run_cmd.setText(tr["run_cmd_toggle"])
+            self.chk_run_cmd.setText("" if getattr(self, "_aj_activo", False) else tr["run_cmd_toggle"])
             self.chk_run_cmd.setToolTip(tr["run_cmd_toggle_tooltip"])
         if hasattr(self, "btn_export_training"):
             self.btn_export_training.setToolTip(tr["btn_export_training_tooltip"])
         if hasattr(self, "mic_button"):
             self.mic_button.setToolTip(tr["mic_tooltip"])
         if hasattr(self, "attach_button"):
-            self.attach_button.setToolTip(tr["attach_tooltip"])
+            self.attach_button.setToolTip(self._tip_mas())
 
         # patch_qt65 (2026-09-18, langfix): mismo bug de arriba, mismos
         # 3 widgets del panel de consola que faltaban en esta lista
@@ -7278,12 +10296,21 @@ class MainWindow(QMainWindow):
 
         self._terminal_log(tr["log_lang_changed"].format(lang_name), "info")
 
+    def _exec_soft(self, dialog) -> int:
+        """Abre un dialogo con bordes suaves y cabecera propia (si la barra propia esta activa)."""
+        if hasattr(self, "title_bar"):
+            try:
+                TBAR.soften_dialog(dialog, dialog.windowTitle(), _ACTIVE_THEME)
+            except Exception:
+                pass
+        return dialog.exec()
+
     def _open_model_download_dialog(self) -> None:
         """Abre el diálogo para ingresar/seleccionar y descargar un tag de modelo de Ollama."""
         dialog = ModelDownloadDialog(
             self.orchestrator.ollama_endpoint, self._current_lang, self
         )
-        dialog.exec()
+        self._exec_soft(dialog)
 
         if dialog.downloaded_tag:
             self._terminal_log(
@@ -7309,8 +10336,519 @@ class MainWindow(QMainWindow):
         if hasattr(self, "terminal_output") and self.terminal_output:
             self.terminal_output.clear()
 
+    def _paginas_ajustes_nuevas(self, AJ):
+        """4-dic: paginas de Ajustes como filas (nombre + para que sirve | control). Mueve los controles que ya existen."""
+        from PyQt6.QtWidgets import QSizePolicy as _QSP
+        en = self._current_lang == "English"
+        L = (lambda es, en_: en_ if en else es)
+        F, G = AJ.Fila, AJ.Grupo
+        self._aj_activo = True
+        self._aj_refs = []   # mantiene vivas las paginas aunque algo falle a mitad (si no, Qt borra los controles movidos)
+
+        # Apariencia
+        p_apar = AJ.pagina(L("Apariencia", "Appearance"), L("Colores e idioma de SovNode.", "SovNode's colors and language."), [
+            G("", [F(L("Tema", "Theme"), L("Los colores de toda la ventana.", "Colors for the whole window."), self.combo_theme),
+                   F(L("Idioma", "Language"), L("Menús, avisos y respuestas.", "Menus, notices and replies."), self.combo_lang)])])
+
+        self._aj_refs.append(p_apar)
+        # Modelo
+        estado = QWidget()
+        _el = QHBoxLayout(estado)
+        _el.setContentsMargins(0, 0, 0, 0)
+        _el.setSpacing(8)
+        _el.addWidget(self.status_dot, 0, Qt.AlignmentFlag.AlignVCenter)
+        _el.addWidget(self.status_label, 1)
+        self.status_label.setObjectName("ajEstado")
+        self.btn_forget_cloud_key.setObjectName("ajPeligro")
+        for b in (self.btn_test_cloud_key, self.btn_forget_cloud_key, self.btn_download_model):
+            b.setSizePolicy(_QSP.Policy.Maximum, _QSP.Policy.Fixed)
+        clave = QWidget()
+        _cl = QVBoxLayout(clave)
+        _cl.setContentsMargins(0, 0, 0, 0)
+        _cl.setSpacing(8)
+        _cl.addWidget(self.cloud_key_input)
+        _bt = QHBoxLayout()
+        _bt.setSpacing(8)
+        _bt.addWidget(self.btn_test_cloud_key)
+        _bt.addWidget(self.btn_forget_cloud_key)
+        _bt.addStretch(1)
+        _cl.addLayout(_bt)
+        self.cloud_usage_label.setWordWrap(True)
+        p_motor = AJ.pagina(L("Modelo", "Model"), L("Qué modelo responde a tus pedidos. El modelo y el presupuesto se eligen debajo de la caja del chat.",
+                                                        "Which model answers your requests. Model and budget are picked under the chat box."), [
+            G(L("Nube", "Cloud"), [
+                F(L("Motor", "Engine"), L("Local usa tu PC; Nube usa la API de un proveedor.", "Local runs on your PC; Cloud uses a provider's API."), self.combo_engine),
+                F(L("Proveedor", "Provider"), L("El servicio que responde en modo Nube.", "The service that answers in Cloud mode."), self.combo_cloud_provider),
+                F(L("Clave API", "API key"), L("Se guarda solo en este equipo.", "Stored only on this computer."), clave, apilado=True, ancho_control=0, sigue=self.cloud_key_input),
+                F(L("Uso en esta sesión", "Usage this session"), "", self.cloud_usage_label),
+            ]),
+            G(L("Local", "Local"), [
+                F(L("Estado de Ollama", "Ollama status"), L("Los modelos locales corren con Ollama en tu PC.", "Local models run with Ollama on your PC."),
+                  estado, extra=[self.btn_download_model], apilado=True, ancho_control=0),
+                F(L("Modelos instalados", "Installed models"), L("Instala, quita y elige un modelo para cada tarea.", "Install, remove and pick a model for each task."),
+                  self.local_models_panel, apilado=True, ancho_control=0, sigue=self.local_models_card),
+            ]),
+        ])
+
+        self._aj_refs.append(p_motor)
+        # Carpetas
+        for chk in (self.chk_workspace_tools, self.chk_small_model, self.chk_run_cmd):
+            chk.setText("")
+            chk.setCursor(Qt.CursorShape.PointingHandCursor)
+        p_ws = AJ.pagina(L("Carpetas", "Folders"), L("Qué puede hacer SovNode dentro de la carpeta que eliges con el + junto al chat.",
+                                                       "What SovNode can do inside the folder you pick with the + next to the chat."), [
+            G("", [
+                F(L("Leer y escribir archivos", "Read and write files"), L("Crea y edita archivos en la carpeta elegida.", "Creates and edits files in the chosen folder."), self.chk_workspace_tools, ancho_control=0),
+                F(L("Ejecutar comandos", "Run commands"), L("Corre programas y pruebas dentro de la carpeta.", "Runs programs and tests inside the folder."), self.chk_run_cmd, ancho_control=0),
+                F(L("Modelo pequeño para pedidos simples", "Small model for simple requests"), L("Usa Haiku en pedidos cortos de código: más rápido y barato.", "Uses Haiku for short code requests: faster and cheaper."), self.chk_small_model, ancho_control=0),
+            ])])
+
+        self._aj_refs.append(p_ws)
+        # Voz
+        self._aj_refs.append(self._build_voice_card())
+        self.slider_tts_rate.setFixedWidth(200)
+        self.tts_rate_label.setFixedWidth(110)
+        self.btn_tts_test.setSizePolicy(_QSP.Policy.Maximum, _QSP.Policy.Fixed)
+        nota = QLabel(L("Solo aparecen las voces instaladas en Windows. Para sumar idiomas: Configuración > Hora e idioma > Voz > Agregar voces.",
+                        "Only voices installed in Windows appear. To add languages: Settings > Time & language > Speech > Add voices."))
+        nota.setObjectName("ajFilaAyuda")
+        nota.setWordWrap(True)
+        g_voz = G("", [
+            F(L("Idioma de la voz", "Voice language"), L("Filtra las voces por idioma.", "Filters voices by language."), self.combo_tts_lang),
+            F(L("Voz", "Voice"), L("La que lee las respuestas en voz alta.", "The one that reads replies aloud."), self.combo_tts_voice, extra=[self.btn_tts_test], ancho_control=230),
+            F(L("Velocidad", "Speed"), L("De 50% a 200%.", "From 50% to 200%."), self.slider_tts_rate, extra=[self.tts_rate_label], ancho_control=200),
+        ])
+        p_voz = AJ.pagina(L("Voz", "Voice"), L("Cómo suena SovNode cuando lee una respuesta.", "How SovNode sounds when it reads a reply."), [g_voz, nota])
+
+        self._aj_refs.append(p_voz)
+        # Exportar y apoyo
+        for b in (self.btn_export, self.btn_export_training, self.btn_donate):
+            b.setSizePolicy(_QSP.Policy.Maximum, _QSP.Policy.Fixed)
+        p_exp = AJ.pagina(L("Exportar y apoyo", "Export & support"), L("Lleva tus conversaciones fuera de SovNode.", "Take your conversations out of SovNode."), [
+            G("", [
+                F(L("Conversación actual", "Current conversation"), L("Se guarda como Markdown (.md), lista para leer o compartir.", "Saved as Markdown (.md), ready to read or share."), None, extra=[self.btn_export]),
+                F(L("Datos de entrenamiento", "Training data"), L("Guarda las correcciones de tus chats como ejemplos (JSONL) para entrenar un modelo propio.", "Saves the corrections in your chats as examples (JSONL) to train your own model."), None, extra=[self.btn_export_training]),
+                F(L("Apoyar el proyecto", "Support the project"), L("SovNode lo hace una sola persona.", "SovNode is made by one person."), None, extra=[self.btn_donate]),
+            ])])
+        return [(L("Apariencia", "Appearance"), "paleta", p_apar), (L("Modelo", "Model"), "chip", p_motor),
+                (L("Carpetas", "Folders"), "folder", p_ws), (L("Voz", "Voice"), "speaker", p_voz),
+                (L("Exportar y apoyo", "Export & support"), "save", p_exp)]
+
+    def _build_settings_and_chats(self, main_layout, sidebar_scroll, sidebar_layout) -> None:
+        """Ajustes en ventana central (categorias izq / opciones der) + panel izquierdo de chats (Crear, Buscar, Recientes)."""
+        # --- 1) Dialogo de ajustes: reusa las secciones ya construidas ---
+        dlg = _FadeDialog(self)
+        dlg.setObjectName("settingsDialog")
+        dlg.setWindowTitle("Ajustes")
+        dlg.resize(820, 560)
+        if hasattr(self, "title_bar"):
+            root = QHBoxLayout(TBAR.soft_shell(dlg, "Ajustes", _ACTIVE_THEME))
+        else:
+            root = QHBoxLayout(dlg)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+        cats = QListWidget()
+        cats.setObjectName("settingsCats")
+        cats.setFixedWidth(190)
+        stack = QStackedWidget()
+
+        def _page(widgets):
+            sc = QScrollArea()
+            sc.setWidgetResizable(True)
+            sc.setFrameShape(QFrame.Shape.NoFrame)
+            host = QWidget()
+            host.setObjectName("settingsPage")
+            lay = QVBoxLayout(host)
+            lay.setContentsMargins(24, 20, 24, 20)
+            lay.setSpacing(12)
+            for w in widgets:
+                card = QFrame()
+                card.setObjectName("settingsCard")
+                cl = QVBoxLayout(card)
+                cl.setContentsMargins(16, 14, 16, 14)
+                cl.addWidget(w)
+                lay.addWidget(card)
+            lay.addStretch(1)
+            sc.setWidget(host)
+            return sc
+
+        for sec in (self.section_appearance, self.section_engine, self.section_workspace):
+            try:
+                sec.toggle_button.setVisible(False)
+                sec.content.setVisible(True)
+            except Exception:
+                pass
+        sidebar_layout.removeWidget(self.btn_donate)
+        _nuevas = None
+        if os.environ.get("SOVNODE_AJUSTES_NUEVOS", "1") != "0":   # 4-dic: ajustes rediseñados (filas + grupos); =0 vuelve a los viejos
+            try:
+                import ajustes_ui as _AJ
+                _nuevas = self._paginas_ajustes_nuevas(_AJ)
+                dlg.setStyleSheet(_AJ.qss(_ACTIVE_THEME))
+                cats.setFixedWidth(206)
+                cats.setIconSize(QSize(16, 16))
+            except Exception as _exc_aj:
+                _nuevas = None
+                with contextlib.suppress(Exception):
+                    self._terminal_log("Ajustes nuevos no disponibles: %r" % (_exc_aj,), "warning")
+        if _nuevas:
+            for name, kind, pg in _nuevas:
+                cats.addItem(QListWidgetItem(_AJ.icono(kind, _ACTIVE_THEME.get("secondary", "#8E8E8E"), 16), name))
+                stack.addWidget(pg)
+        else:
+            pages = [
+                ("Apariencia", [self.section_appearance]),
+                ("Motor", [self.section_engine]),
+                ("Workspace", [self.section_workspace]),
+                ("Voz", [self._build_voice_card()]),
+                ("Exportar y apoyo", [self.btn_export, self.btn_export_training, self.btn_donate]),
+            ]
+            for name, ws in pages:
+                cats.addItem(name)
+                stack.addWidget(_page(ws))
+        cats.currentRowChanged.connect(stack.setCurrentIndex)
+        cats.setCurrentRow(0)
+        root.addWidget(cats)
+        root.addWidget(stack, 1)
+        self._settings_dialog = dlg
+        main_layout.removeWidget(sidebar_scroll)
+        sidebar_scroll.setParent(None)
+        self._settings_old_sidebar = sidebar_scroll
+
+        # --- 2) Panel izquierdo de chats ---
+        panel = QFrame()
+        panel.setObjectName("chatSidebar")
+        panel.setFixedWidth(250)
+        pl = QVBoxLayout(panel)
+        pl.setContentsMargins(10, 12, 10, 10)
+        pl.setSpacing(6)
+        btn_new = QPushButton("＋  Crear")
+        btn_new.setObjectName("chatSidebarBtn")
+        btn_new.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_new.clicked.connect(self._on_new_tab_clicked)
+        self._chat_search = QLineEdit()
+        self._chat_search.setObjectName("chatSidebarSearch")
+        self._chat_search.setPlaceholderText("Buscar chats…")
+        self._chat_search.setClearButtonEnabled(True)
+        lbl = QLabel("Recientes")
+        lbl.setObjectName("chatSidebarLabel")
+        self._chat_list = QListWidget()
+        self._chat_list.setObjectName("chatSidebarList")
+        self._chat_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        pl.addWidget(btn_new)
+        pl.addWidget(self._chat_search)
+        try:   # 4-dic: Arte y Plugins como en Claude (antes quedaban en la barra vieja, que se esconde en Ajustes)
+            import ajustes_ui as _AJP
+            _sec = _ACTIVE_THEME.get("secondary", "#8E8E8E")
+            for _attr, _txt, _kind in (("btn_arte", "Arte" if self._current_lang != "English" else "Art", "imagen"),
+                                       ("btn_plugins", "Plugins", "pieza")):
+                _b = getattr(self, _attr, None)
+                if _b is None:
+                    continue
+                _b.setParent(None)
+                _b.setText("  " + _txt)
+                _b.setObjectName("chatSidebarBtn")
+                _b.setIcon(_AJP.icono(_kind, _sec, 16))
+                _b.setIconSize(QSize(16, 16))
+                pl.addWidget(_b)
+        except Exception:
+            pass
+        pl.addSpacing(6)
+        pl.addWidget(lbl)
+        pl.addWidget(self._chat_list, 1)
+        btn_set = QPushButton("  Ajustes")
+        btn_set.setObjectName("chatSidebarBtn")
+        btn_set.setIcon(icons.icon("gear", _ACTIVE_THEME["secondary"], 16))   # engranaje dibujado con el color del tema (el emoji ⚙ se veia de otro color)
+        btn_set.setIconSize(QSize(16, 16))
+        btn_set.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_set.clicked.connect(self._toggle_config_panel)
+        pl.addWidget(btn_set)
+        self.btn_config.setVisible(False)
+        main_layout.insertWidget(0, panel)
+        self._chat_panel = panel
+        if hasattr(self, "title_bar"):
+            self.title_bar.sidebar_toggle_requested.connect(self._toggle_chat_panel_animated)
+            self.title_bar.new_chat_requested.connect(self._on_new_tab_clicked)
+
+            def _current_chat_title() -> str:
+                it = self._chat_list.currentItem()
+                return it.text() if it is not None else ""
+            self.title_bar.set_title_provider(_current_chat_title)
+            self.title_bar.apply_theme(_ACTIVE_THEME)
+            try:
+                self._crear_progreso()   # 2-dic: boton "Progreso" arriba a la derecha
+            except Exception as _e_prog:
+                logger.warning("[progreso] no se pudo crear el panel: %s", _e_prog)
+        self.chat_tab_bar.setVisible(False)
+        self.btn_new_chat.setVisible(False)
+
+        # --- barra modelo/esfuerzo bajo la caja de entrada (como Claude) ---
+        bar = QWidget()
+        bar.setObjectName("modelBar")
+        bl = QHBoxLayout(bar)
+        bl.setContentsMargins(0, 0, 0, 6)
+        bl.setSpacing(4)
+        bl.addStretch(1)
+        self._local_model_badge = QLabel("Local (Ollama)")
+        self._local_model_badge.setObjectName("modelBarBadge")
+        bl.addWidget(self._local_model_badge)
+        self.combo_local_model = QComboBox()
+        self.combo_local_model.setObjectName("inputBarCombo")
+        self.combo_local_model.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.combo_local_model.setMinimumWidth(150)
+        self.combo_local_model.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.combo_local_model.setToolTip("Modelo local (Ollama)")
+        self.combo_local_model.activated.connect(self._on_local_model_chosen)
+        self.local_models_ready.connect(self._fill_local_models)
+        bl.addWidget(self.combo_local_model)
+        for w in (self.cloud_model_input, self.combo_cloud_budget):
+            try:
+                w.parentWidget().layout().removeWidget(w)
+            except Exception:
+                pass
+            w.setObjectName("inputBarCombo")
+            w.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+            w.setCursor(Qt.CursorShape.PointingHandCursor)
+            bl.addWidget(w)
+        self.cloud_model_input.setMinimumWidth(150)
+        self.combo_cloud_budget.setMinimumWidth(120)
+        wrap = QWidget()
+        wl = QHBoxLayout(wrap)
+        wl.setContentsMargins(0, 0, 0, 0)
+        wl.addStretch(1)
+        wl.addWidget(bar, 12)
+        wl.addStretch(1)
+        bar.setMaximumWidth(900)
+        def _insert_bar():
+            clay = self.chat_scroll.parentWidget().layout()
+            _w = self.attach_button
+            while _w is not None and clay.indexOf(_w) < 0:
+                _w = _w.parentWidget()
+            _idx = clay.indexOf(_w) + 1 if _w is not None else clay.indexOf(self.chat_scroll) + 3
+            clay.insertWidget(_idx, wrap)
+            self._model_bar_wrap = wrap
+            self._update_cloud_key_visibility()
+            self._refresh_local_models()
+            QTimer.singleShot(150, self._show_memory_bubble)
+        QTimer.singleShot(0, _insert_bar)
+        self._chat_sync_sig = None
+        self._chat_syncing = False
+        self._chat_panel_widgets = (btn_new, self._chat_search, lbl, btn_set, cats, dlg)
+        self._retranslate_chat_panel()
+
+        def sync():
+            self._place_memory_bubble()
+            n = self.chat_tab_bar.count()
+            texts = [self.chat_tab_bar.tabText(i) for i in range(n)]
+            cur = self.chat_tab_bar.currentIndex()
+            q = self._chat_search.text().strip().lower()
+            sig = (tuple(texts), cur, q)
+            if sig == self._chat_sync_sig:
+                return
+            self._chat_sync_sig = sig
+            self._chat_syncing = True
+            self._chat_list.clear()
+            for i in range(n - 1, -1, -1):
+                t = texts[i] or "Nuevo chat"
+                if q and q not in t.lower():
+                    continue
+                it = QListWidgetItem(t)
+                it.setData(Qt.ItemDataRole.UserRole, i)
+                self._chat_list.addItem(it)
+                if i == cur:
+                    self._chat_list.setCurrentItem(it)
+            self._chat_syncing = False
+
+        def picked(it):
+            if self._chat_syncing or it is None:
+                return
+            if getattr(self, "_vista_actual", "chat") != "chat":   # 4-dic: desde Arte/Plugins, un chat de la lista vuelve al chat
+                self._mostrar_vista("chat")
+            self._home_new_pending = False
+            self._hide_memory_bubble()
+            i = it.data(Qt.ItemDataRole.UserRole)
+            if i is not None and i != self.chat_tab_bar.currentIndex():
+                self.chat_tab_bar.setCurrentIndex(i)
+
+        def menu(pos):
+            it = self._chat_list.itemAt(pos)
+            if it is None:
+                return
+            m = QMenu(self)
+            act = m.addAction("Cerrar chat")
+            if m.exec(self._chat_list.mapToGlobal(pos)) is act:
+                self._on_tab_close_requested(it.data(Qt.ItemDataRole.UserRole))
+
+        self._chat_list.itemClicked.connect(picked)
+        self._chat_list.customContextMenuRequested.connect(menu)
+        self._chat_search.textChanged.connect(lambda _t: sync())
+        self._chat_sync_timer = QTimer(self)
+        self._chat_sync_timer.timeout.connect(sync)
+        self._chat_sync_timer.start(300)
+        sync()
+
+    def _toggle_chat_panel_animated(self) -> None:
+        """Mostrar/ocultar el panel de chats con una transicion suave (antes: setVisible, un corte instantaneo que
+        re-acomodaba toda la ventana de golpe -> 'frame congelado'). El ancho baja/sube en ~220 ms y el chat se
+        mueve con el, sin recalcular todos los mensajes en cada cuadro (ver _refresh_bubble_widths)."""
+        p = self._chat_panel
+        full = 250
+        a = getattr(self, "_panel_anim", None)
+        if a is not None and a.state() == QAbstractAnimation.State.Running:
+            a.stop()
+        abrir = not getattr(self, "_panel_abierto", True)
+        self._panel_abierto = abrir
+        ini = p.width() if p.isVisible() else 0
+        fin = full if abrir else 0
+        if abrir:
+            p.setFixedWidth(max(1, ini))
+            p.show()
+        anim = QVariantAnimation(self)
+        anim.setStartValue(float(ini))
+        anim.setEndValue(float(fin))
+        anim.setDuration(220)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+        def paso(v):
+            w = int(v)
+            if w <= 0:
+                p.setFixedWidth(1)
+            else:
+                p.setFixedWidth(w)
+
+        def listo():
+            if not abrir:
+                p.hide()
+            p.setFixedWidth(full)
+            self._panel_anim = None
+            QTimer.singleShot(0, self._refresh_bubble_widths)
+
+        anim.valueChanged.connect(paso)
+        anim.finished.connect(listo)
+        self._panel_anim = anim
+        self._panel_animando = True
+        anim.finished.connect(lambda: setattr(self, "_panel_animando", False))
+        anim.start()
+
+    def _build_voice_card(self) -> QWidget:
+        """Ajustes > Voz: idioma, voz/acento (las voces SAPI5 instaladas en Windows), velocidad y prueba. (30-nov)"""
+        from PyQt6.QtWidgets import QSlider
+        en = self._current_lang == "English"
+        qs = QSettings("SovNode", "SovNode")
+        box = QWidget()
+        lay = QVBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(8)
+        t = QLabel("Text-to-speech voice" if en else "Voz para escuchar el texto")
+        t.setObjectName("sectionTitle")
+        lay.addWidget(t)
+        lay.addWidget(QLabel("Language" if en else "Idioma"))
+        self.combo_tts_lang = _AnimCombo()
+        for code, label in (("auto", "Automatic (UI language)" if en else "Automático (idioma de la interfaz)"),
+                            ("es", "Español"), ("en", "English"), ("all", "All voices" if en else "Todas las voces")):
+            self.combo_tts_lang.addItem(label, code)
+        _i = self.combo_tts_lang.findData(qs.value("tts/lang", "auto", type=str))
+        self.combo_tts_lang.setCurrentIndex(max(0, _i))
+        lay.addWidget(self.combo_tts_lang)
+        lay.addWidget(QLabel("Voice / accent" if en else "Voz y acento"))
+        self.combo_tts_voice = _AnimCombo()
+        self.combo_tts_voice.addItem("Loading voices…" if en else "Cargando voces…", "")
+        lay.addWidget(self.combo_tts_voice)
+        self.tts_rate_label = QLabel("")
+        lay.addWidget(self.tts_rate_label)
+        self.slider_tts_rate = QSlider(Qt.Orientation.Horizontal)
+        self.slider_tts_rate.setRange(50, 200)
+        self.slider_tts_rate.setSingleStep(5)
+        self.slider_tts_rate.setPageStep(10)
+        try:
+            _r = int(qs.value("tts/rate_pct", 100))
+        except Exception:
+            _r = 100
+        self.slider_tts_rate.setValue(max(50, min(200, _r)))
+        lay.addWidget(self.slider_tts_rate)
+        _ext = QHBoxLayout()
+        _l50 = QLabel("50%")
+        _l200 = QLabel("200%")
+        for _l in (_l50, _l200):
+            _l.setStyleSheet("color: #8E8E8E; font-size: 11px;")
+        _ext.addWidget(_l50)
+        _ext.addStretch(1)
+        _ext.addWidget(QLabel("100%"))
+        _ext.addStretch(1)
+        _ext.addWidget(_l200)
+        lay.addLayout(_ext)
+        row = QHBoxLayout()
+        self.btn_tts_test = QPushButton("Test voice" if en else "Probar voz")
+        self.btn_tts_test.setObjectName("secondaryButton")
+        row.addWidget(self.btn_tts_test)
+        row.addStretch(1)
+        lay.addLayout(row)
+        nota = QLabel(
+            "Only the voices installed in Windows appear here (SAPI5). To get more languages or accents: Windows Settings > Time & language > Speech > Add voices."
+            if en else
+            "Aquí solo aparecen las voces instaladas en Windows (SAPI5). Para más idiomas o acentos: Configuración de Windows > Hora e idioma > Voz > Agregar voces. Las voces 'naturales' de Windows 11 pueden no aparecer.")
+        nota.setWordWrap(True)
+        nota.setStyleSheet("color: #8E8E8E; font-size: 11px;")
+        lay.addWidget(nota)
+        self._tts_voces = []
+
+        def _rate_txt():
+            self.tts_rate_label.setText(("Speed: %d%%" if en else "Velocidad: %d%%") % self.slider_tts_rate.value())
+
+        def _llenar():
+            pref = self.combo_tts_lang.currentData()
+            if pref == "auto":
+                pref = "en" if self._current_lang == "English" else "es"
+            self.combo_tts_voice.blockSignals(True)
+            self.combo_tts_voice.clear()
+            self.combo_tts_voice.addItem("Automatic (best match)" if en else "Automática (la mejor para el idioma)", "")
+            for vid, name, langs in self._tts_voces:
+                if pref != "all" and _tts_locale(vid, name, langs)[0] != pref:
+                    continue
+                self.combo_tts_voice.addItem(_tts_etiqueta(vid, name, langs), vid)
+            _j = self.combo_tts_voice.findData(qs.value("tts/voice_id", "", type=str))
+            self.combo_tts_voice.setCurrentIndex(max(0, _j))
+            self.combo_tts_voice.blockSignals(False)
+
+        def _llegaron(voces):
+            self._tts_voces = voces
+            _llenar()
+
+        def _lang_cambio():
+            QSettings("SovNode", "SovNode").setValue("tts/lang", self.combo_tts_lang.currentData())
+            QSettings("SovNode", "SovNode").setValue("tts/voice_id", "")
+            _llenar()
+
+        def _voz_cambio():
+            QSettings("SovNode", "SovNode").setValue("tts/voice_id", self.combo_tts_voice.currentData() or "")
+
+        def _rate_cambio():
+            QSettings("SovNode", "SovNode").setValue("tts/rate_pct", self.slider_tts_rate.value())
+            _rate_txt()
+
+        def _probar():
+            vid = self.combo_tts_voice.currentData() or ""
+            _cult = next((lg for (i_, n_, lg) in self._tts_voces if i_ == vid), "") if vid else ""
+            lang = _tts_locale("", "", _cult)[0] if _cult else ("en" if self._current_lang == "English" else "es")
+            muestra = "Hello, this is how this voice sounds." if lang == "en" else "Hola, así suena esta voz."
+            self._play_tts(muestra)
+
+        self.combo_tts_lang.currentIndexChanged.connect(lambda _i: _lang_cambio())
+        self.combo_tts_voice.currentIndexChanged.connect(lambda _i: _voz_cambio())
+        self.slider_tts_rate.valueChanged.connect(lambda _v: _rate_cambio())
+        self.btn_tts_test.clicked.connect(_probar)
+        _rate_txt()
+        self._tts_voice_list_worker = _VoiceListWorker()   # (no es _voice_worker: ese nombre es del microfono)
+        self._tts_voice_list_worker.listo.connect(_llegaron)
+        QTimer.singleShot(1500, self._tts_voice_list_worker.start)   # unos segundos despues del arranque: no compite con la carga inicial
+        return box
+
     def _toggle_config_panel(self) -> None:
         """⚙: muestra/oculta el panel con lo que antes vivía fijo en la barra lateral."""
+        dlg = getattr(self, "_settings_dialog", None)
+        if dlg is not None:
+            dlg.exec()
+            return
         self.config_panel.setVisible(not self.config_panel.isVisible())
 
     _STAGE_LABELS: Dict[str, str] = {
@@ -7413,8 +10951,11 @@ class MainWindow(QMainWindow):
         if not bits:
             return ""
         perf_suffix = self._format_generation_perf(profile)
+        if LF is not None and LF.ingles():
+            _trad = {"Generación": "Generation", "Herramientas": "Tools", "Memoria": "Memory", "Otro": "Other"}
+            bits = [b.replace(b.split(" ")[0], _trad.get(b.split(" ")[0], b.split(" ")[0]), 1) for b in bits]
         return (
-            "Últ. turno: " + " · ".join(bits)
+            ("Last turn: " if LF is not None and LF.ingles() else "Últ. turno: ") + " · ".join(bits)
             + f"  (total {self._format_ms(total_ms)})"
             + perf_suffix
         )
@@ -7435,7 +10976,7 @@ class MainWindow(QMainWindow):
 
         parts: List[str] = []
         with contextlib.suppress(Exception):
-            telemetry = get_system_telemetry()
+            telemetry = get_system_telemetry_nonblocking()
             if "gpu_vram_used_mb" in telemetry and "gpu_vram_total_mb" in telemetry:
                 parts.append(
                     f"VRAM {telemetry['gpu_vram_used_mb']}/{telemetry['gpu_vram_total_mb']}MB"
@@ -7459,12 +11000,32 @@ class MainWindow(QMainWindow):
             self.stage_metrics_label.setText(stage_text)
 
     def _new_session_dict(self) -> Dict[str, Any]:
-        return {"id": uuid.uuid4().hex, "title": None, "entries": []}
+        return {"id": uuid.uuid4().hex, "title": None, "entries": [], "carpetas": [], "activa": ""}
 
     def _snapshot_current_session(self) -> None:
         """Guarda el transcript VISIBLE actual en su sesión, antes de reemplazarlo por el de otra pestaña."""
         if 0 <= self._active_session_index < len(self._chat_sessions):
             self._chat_sessions[self._active_session_index]["entries"] = list(self._chat_entries)
+            if not getattr(self, "_carpetas_de_inicio", False):   # 4-dic: cada chat guarda SUS carpetas
+                self._chat_sessions[self._active_session_index]["carpetas"] = self._lista_carpetas()
+                self._chat_sessions[self._active_session_index]["activa"] = self._carpeta_activa()
+
+    def _aplicar_carpetas(self, carpetas, activa: str = "") -> None:
+        """4-dic: pone en la lista SOLO las carpetas de este chat (las de otros chats no se ven ni se usan aqui)."""
+        try:
+            wl = self.workspaces_list
+            wl.clear()
+            for c in carpetas or []:
+                with contextlib.suppress(Exception):
+                    self._workspace_scanner.add_root(c)
+                it = QListWidgetItem(c)
+                it.setToolTip(c)
+                wl.addItem(it)
+            QSettings("SovNode", "SovNode").setValue("workspace/activa", activa or (carpetas[-1] if carpetas else ""))
+            self._sync_tool_sandbox_root()
+            self._actualizar_carpetas_ui()
+        except Exception as exc:
+            logger.warning("[carpetas por chat] %s", exc)
 
     def _replay_session_entries(self, entries: List["ChatEntry"]) -> None:
         for entry in entries:
@@ -7488,13 +11049,24 @@ class MainWindow(QMainWindow):
         for web_card in self._web_card_widgets:
             web_card.deleteLater()
         self._web_card_widgets.clear()
+        # tarjetas "Trabajo Ns - N pasos" de los turnos anteriores (viven en el layout, no en _bubble_widgets): sin esto se quedaban en el chat nuevo
+        with contextlib.suppress(Exception):
+            for _i in range(self.chat_layout.count() - 1, -1, -1):
+                _it = self.chat_layout.itemAt(_i)
+                _w = _it.widget() if _it is not None else None
+                if _w is not None and isinstance(_w, ThinkingWidget):
+                    self.chat_layout.takeAt(_i)
+                    _w.deleteLater()
+        self._thinking_widget = None
+        self._last_thinking_widget = None
+        self._pending_steps = []
         self._chat_entries.clear()
         self._set_header_status_badge(None)
         self.orchestrator.clear_conversation_memory()
 
     def _clear_chat(self) -> None:
         self._reset_chat_widgets_and_memory()
-        self._add_bubble("assistant", I18N[self._current_lang]["new_chat_msg"])
+        pass  # el chat nuevo empieza con el mensaje del usuario
         self._terminal_log(I18N[self._current_lang]["log_new_chat"], "info")
 
     def _activate_session(self, index: int) -> None:
@@ -7516,10 +11088,16 @@ class MainWindow(QMainWindow):
         """
         self._active_session_index = index
         session = self._chat_sessions[index]
+        if not getattr(self, "_carpetas_de_inicio", False):   # 4-dic: entrar a un chat = sus carpetas
+            self._aplicar_carpetas(session.get("carpetas", []), session.get("activa", ""))
+        self._carpetas_de_inicio = False
 
         if session["entries"]:
             self._reset_chat_widgets_and_memory()
             self._replay_session_entries(session["entries"])
+            # Cada pestaña recupera SU memoria (ver Orchestrator.set_conversation_session).
+            with contextlib.suppress(Exception):
+                self.orchestrator.set_conversation_session(session.get("id"))
             tr = I18N[self._current_lang]
             self._terminal_log(
                 f"{tr['btn_new_chat_tooltip']}: {session.get('title') or tr['tab_new_chat_title']}",
@@ -7527,6 +11105,8 @@ class MainWindow(QMainWindow):
             )
         else:
             self._clear_chat()
+            with contextlib.suppress(Exception):
+                self.orchestrator.set_conversation_session(session.get("id"))
 
     def _maybe_set_active_tab_title(self, first_message: str) -> None:
         """Titula la pestaña activa con el primer mensaje del usuario, la primera vez que envía algo en ella."""
@@ -7535,9 +11115,13 @@ class MainWindow(QMainWindow):
         session = self._chat_sessions[self._active_session_index]
         if session["title"]:
             return
-        title = (first_message or "").strip().replace("\n", " ")
-        if len(title) > 28:
-            title = title[:28].rstrip() + "…"
+        title = ""
+        with contextlib.suppress(Exception):
+            title = _titulo_chat(first_message) if _titulo_chat else ""   # titulo con el TEMA del pedido (titulos.py)
+        if not title:   # respaldo: el primer mensaje cortado
+            title = (first_message or "").strip().replace("\n", " ")
+            if len(title) > 28:
+                title = title[:28].rstrip() + "…"
         session["title"] = title or I18N[self._current_lang]["tab_new_chat_title"]
         self.chat_tab_bar.setTabText(self._active_session_index, session["title"])
 
@@ -7573,9 +11157,146 @@ class MainWindow(QMainWindow):
                 self._on_tab_close_requested(i)
                 return
 
+    def _memory_greeting_text(self) -> str:
+        """Texto del globo de Crear, 100% local y sin costo: usa el resumen guardado de la conversacion."""
+        import re as _re
+        anchor = ""
+        try:
+            mg = self.orchestrator.memory_graph
+            row = mg.conn.execute("SELECT anchor, middle FROM conversation_summary_s ORDER BY updated_at DESC LIMIT 1").fetchone()
+            if row:
+                anchor = (row[1] or row[0] or "").strip()
+            if not isinstance(anchor, str):
+                raise TypeError("no str")
+        except Exception:
+            anchor = ""
+            try:
+                import sqlite3, os
+                db = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "sovnode_memory.db")
+                row = sqlite3.connect(db).execute("SELECT anchor, middle FROM conversation_summary_s ORDER BY updated_at DESC LIMIT 1").fetchone()
+                if row:
+                    anchor = (row[1] or row[0] or "").strip()
+            except Exception:
+                anchor = ""
+        anchor = _re.sub(r"\s+", " ", anchor)
+        if not anchor:
+            return "Chat nuevo. Todavía no tengo recuerdos tuyos; los iré guardando mientras hablamos."
+        first = _re.split(r"(?<=[.!?])\s", anchor)
+        a = " ".join(first[:2]).strip()
+        if len(a) > 220:
+            a = a[:220].rstrip() + "…"
+        return "Esto es lo último que recuerdo de nuestras conversaciones:\n\n" + a + "\n\n¿Seguimos con eso o empezamos algo nuevo?"
+
+    def _show_memory_bubble(self) -> None:
+        h = getattr(self, "_home", None)
+        if h is None:
+            h = HomeScreen(self.chat_scroll)
+            self._home = h
+        try:
+            th = THEMES.get(self.combo_theme.currentText(), {})
+        except Exception:
+            th = {}
+        h.set_content(self._current_lang == "English", th.get("bg", "#171717"), th.get("accent", "#E07A5F"))
+        h.setGeometry(0, 0, self.chat_scroll.width(), self.chat_scroll.height())
+        # mover la caja de escribir (y la barra de modelo/esfuerzo) al centro de la pantalla de inicio
+        if not getattr(self, "_composer_in_home", False):
+            clay = self.chat_scroll.parentWidget().layout()
+            self._composer_slots = []
+            for w in (getattr(self, "attachment_preview_container", None),
+                      getattr(self, "_input_wrap", None), getattr(self, "_model_bar_wrap", None)):
+                if w is None:
+                    continue
+                self._composer_slots.append((w, clay.indexOf(w)))
+            for w, _i in self._composer_slots:
+                clay.removeWidget(w)
+                h.column.addWidget(w)
+                if w is not getattr(self, "attachment_preview_container", None) or self._attachments:
+                    w.show()
+            self._composer_in_home = True
+        h.show()
+        h.raise_()
+        try:
+            self.input_field.setFocus()
+        except Exception:
+            pass
+
+    def _place_memory_bubble(self) -> None:
+        h = getattr(self, "_home", None)
+        if h is not None and h.isVisible():
+            h.setGeometry(0, 0, self.chat_scroll.width(), self.chat_scroll.height())
+
+    def _hide_memory_bubble(self) -> None:
+        h = getattr(self, "_home", None)
+        if h is None or not h.isVisible():
+            return
+        _slide = None
+        if getattr(self, "_composer_in_home", False):
+            with contextlib.suppress(Exception):   # foto de la caja en el CENTRO, para animarla hacia abajo
+                _iw = getattr(self, "_input_wrap", None)
+                if _iw is not None and _iw.isVisible() and self.isVisible():
+                    _slide = (None, None)   # ya no se toma foto de la caja
+            clay = self.chat_scroll.parentWidget().layout()
+            base = clay.indexOf(self.chat_scroll) + 1
+            for n, (w, _i) in enumerate(getattr(self, "_composer_slots", [])):
+                h.column.removeWidget(w)
+                clay.insertWidget(base + n, w)
+                if w is not getattr(self, "attachment_preview_container", None) or self._attachments:
+                    w.show()
+            self._composer_in_home = False
+        h.hide()
+        if _slide is not None:
+            QTimer.singleShot(0, lambda: self._deslizar_caja(_slide[0], _slide[1]))
+
+    def _deslizar_caja(self, pm, origen) -> None:
+        """Transicion al enviar desde la pantalla de inicio: la caja de escribir APARECE suavemente en su lugar de siempre (30-nov).
+        Antes una FOTO de la caja viajaba por encima de la ventana: salia con fondo blanco y volaba a una esquina. Ahora no hay foto:
+        solo un fundido (opacidad 0 -> 1) de la caja real, que ya esta en su sitio (no se mueve el layout: sin saltos)."""
+        try:
+            iw = getattr(self, "_input_wrap", None)
+            if iw is None:
+                return
+            efecto = QGraphicsOpacityEffect(iw)
+            efecto.setOpacity(0.0)
+            iw.setGraphicsEffect(efecto)
+            ap = QPropertyAnimation(efecto, b"opacity", self)
+            ap.setStartValue(0.0)
+            ap.setEndValue(1.0)
+            ap.setDuration(260)
+            ap.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+            def fin():
+                with contextlib.suppress(Exception):
+                    iw.setGraphicsEffect(None)
+                self._slide_anim = None
+
+            ap.finished.connect(fin)
+            self._slide_anim = ap
+            ap.start()
+        except Exception:
+            with contextlib.suppress(Exception):
+                self._input_wrap.setGraphicsEffect(None)
+
     def _on_new_tab_clicked(self) -> None:
+        """Crear: muestra la pantalla de inicio; el chat nuevo se crea recien al enviar el primer mensaje."""
+        if getattr(self, "_vista_actual", "chat") != "chat":
+            self._mostrar_vista("chat")
+        sess = None
+        if 0 <= self._active_session_index < len(self._chat_sessions):
+            sess = self._chat_sessions[self._active_session_index]
+        self._home_new_pending = bool(sess and sess.get("title"))
+        if self._home_new_pending:
+            self._snapshot_current_session()
+            self._carpetas_de_inicio = False
+            self._aplicar_carpetas([], "")
+            self._carpetas_de_inicio = True   # lo que se elija ahora es del chat que se crea al enviar
+        self._show_memory_bubble()
+
+    def _on_new_tab_clicked_core(self) -> None:
         self._snapshot_current_session()
-        self._chat_sessions.append(self._new_session_dict())
+        _nueva = self._new_session_dict()
+        if getattr(self, "_carpetas_de_inicio", False):   # 4-dic: el chat nuevo se queda con lo elegido en la pantalla de inicio
+            _nueva["carpetas"], _nueva["activa"] = self._lista_carpetas(), self._carpeta_activa()
+        self._chat_sessions.append(_nueva)
         new_index = len(self._chat_sessions) - 1
 
         self.chat_tab_bar.blockSignals(True)
@@ -7587,6 +11308,8 @@ class MainWindow(QMainWindow):
         self._activate_session(new_index)
 
     def _on_tab_bar_changed(self, index: int) -> None:
+        self._hide_memory_bubble()
+        self._home_new_pending = False
         """
         Solo se dispara ante un click DIRECTO del usuario sobre una
         pestaña existente — todo cambio de pestaña disparado por nuestro
@@ -7596,8 +11319,13 @@ class MainWindow(QMainWindow):
         medio actualizar.
         """
         if index < 0 or index >= len(self._chat_sessions) or index == self._active_session_index:
+            if getattr(self, "_carpetas_de_inicio", False) and 0 <= index == self._active_session_index:
+                self._carpetas_de_inicio = False   # volvio al mismo chat desde "Crear": recupera sus carpetas
+                _s = self._chat_sessions[index]
+                self._aplicar_carpetas(_s.get("carpetas", []), _s.get("activa", ""))
             return
         self._snapshot_current_session()
+        self._carpetas_de_inicio = False
         self._activate_session(index)
 
     def _on_tab_close_requested(self, index: int) -> None:
@@ -7714,6 +11442,8 @@ class MainWindow(QMainWindow):
         impedir que el panel de Workspaces siga funcionando para RAG.
         """
         try:
+            with contextlib.suppress(Exception):   # 3-dic: sin carpeta asignada -> el codigo va al chat (ver _workspace_tools_are_enabled)
+                self.orchestrator.workspace_has_folder = self.workspaces_list.count() > 0
             tools = getattr(self.orchestrator, "tools", None)
             sandbox = getattr(tools, "sandbox", None)
             if sandbox is None:
@@ -7734,11 +11464,13 @@ class MainWindow(QMainWindow):
             # `workspace/` junto a la instalación, creada si no existe) en
             # vez de duplicar esa lógica acá.
             new_root = (
-                self.workspaces_list.item(count - 1).text()
+                (self._carpeta_activa() or self.workspaces_list.item(count - 1).text())   # 2-dic: la carpeta marcada como activa
                 if count > 0
                 else str(sandbox._default_isolated_root())
             )
             sandbox.set_root(new_root)
+            with contextlib.suppress(Exception):
+                self._actualizar_carpetas_ui()
             tr = I18N.get(self._current_lang, I18N["Español"])
             self._terminal_log(tr["log_tool_sandbox_synced"].format(new_root), "info")
         except Exception as exc:
@@ -7763,6 +11495,9 @@ class MainWindow(QMainWindow):
             self._terminal_log(tr["log_workspaces_load_failed"].format(exc), "warn")
             return
 
+        self._carpetas_recientes = [f for f in folders if f]
+        if os.environ.get("SOVNODE_CARPETAS_POR_CHAT", "1") != "0":   # 4-dic: cada chat empieza sin carpeta; estas quedan en "Recientes"
+            folders = []
         for folder in folders:
             if self._workspace_scanner.add_root(folder):
                 _persisted_item = QListWidgetItem(folder)
@@ -7820,6 +11555,9 @@ class MainWindow(QMainWindow):
         item.setToolTip(folder)
         self.workspaces_list.addItem(item)
         self._terminal_log(tr["log_workspace_added"].format(folder), "ok")
+        QSettings("SovNode", "SovNode").setValue("workspace/activa", folder)   # 2-dic: la nueva carpeta queda activa
+        if not self.chk_workspace_tools.isChecked():
+            self.chk_workspace_tools.setChecked(True)
 
         try:
             self.orchestrator.memory_graph.add_workspace_folder(folder)
@@ -7917,7 +11655,9 @@ class MainWindow(QMainWindow):
         ni siquiera debería ser posible escribir/tocar Enter mientras
         hay un turno en curso, reentrancia aparte.
         """
-        self.input_field.setEnabled(enabled)
+        # 5-dic (pedido de Stephen): la caja sigue activa mientras SovNode trabaja; lo que se envie queda EN COLA
+        # (_send_message -> _encolar) y sale solo al terminar el turno. El doble envio lo sigue frenando _is_processing_turn.
+        self.input_field.setEnabled(True)
         self.combo_lang.setEnabled(enabled)
         self.combo_theme.setEnabled(enabled)
         if hasattr(self, "btn_download_model"):
@@ -7931,7 +11671,7 @@ class MainWindow(QMainWindow):
         if hasattr(self, "mic_button"):
             self.mic_button.setEnabled(enabled)
         if hasattr(self, "attach_button"):
-            self.attach_button.setEnabled(enabled)
+            self.attach_button.setEnabled(True)   # 5-dic: se puede adjuntar para el mensaje en cola
 
     def _attach_image_from_source(self, source) -> bool:
         """
@@ -7989,15 +11729,9 @@ class MainWindow(QMainWindow):
             self._terminal_log(tr["attach_load_failed"], "warn")
             return False
 
-        self._attached_file_path = None
-        self._attached_file_content = None
-        self._attached_image_path = tmp_path
-        self.attachment_type_badge_label.setVisible(False)
-        self.attachment_thumb_label.setVisible(True)
-        self.attachment_thumb_label.setPixmap(QPixmap.fromImage(image))
-        self.attachment_name_label.setText(display_name)
-        self.attachment_preview_container.setVisible(True)
-        return True
+        return self._add_attachment(
+            "image", tmp_path, display_name, pixmap=QPixmap.fromImage(image)
+        )
 
     def _on_image_pasted(self, image) -> None:
         """Ctrl+V con píxeles reales en el portapapeles (captura de
@@ -8038,6 +11772,10 @@ class MainWindow(QMainWindow):
         tr = I18N.get(self._current_lang, I18N["Español"])
         path = Path(file_path)
         try:
+            if path.stat().st_size > TEXT_ATTACH_MAX_BYTES:   # 5-dic: un archivo enorme no entra al pedido
+                self._terminal_log(("File too big to attach (max 1.5 MB): %s" if self._current_lang == "English"
+                                    else "Archivo demasiado grande para adjuntar (máx. 1,5 MB): %s") % path.name, "warn")
+                return False
             content = path.read_text(encoding="utf-8")
         except Exception as exc:
             logger.warning(
@@ -8049,19 +11787,10 @@ class MainWindow(QMainWindow):
             )
             return False
 
-        self._attached_image_path = None
-        self._attached_file_path = str(path)
-        self._attached_file_content = content
-
-        self.attachment_thumb_label.clear()
-        self.attachment_thumb_label.setVisible(False)
-        self.attachment_type_badge_label.setText(
-            path.suffix.lstrip(".").upper() or "TXT"
+        return self._add_attachment(
+            "file", str(path), path.name, content=content,
+            badge=path.suffix.lstrip(".").upper() or "TXT",
         )
-        self.attachment_type_badge_label.setVisible(True)
-        self.attachment_name_label.setText(path.name)
-        self.attachment_preview_container.setVisible(True)
-        return True
 
     def _open_attach_file_dialog(self) -> None:
         """
@@ -8076,12 +11805,30 @@ class MainWindow(QMainWindow):
         `Orchestrator._call_claude_api_raw`.
         """
         tr = I18N.get(self._current_lang, I18N["Español"])
-        file_path, _ = QFileDialog.getOpenFileName(
+        file_paths, _ = QFileDialog.getOpenFileNames(
             self, tr["attach_dialog_title"], "", tr["attach_dialog_filter"],
         )
-        if not file_path:
-            return
-        self._attach_image_from_source(file_path)
+        for file_path in file_paths or []:
+            _suf = Path(file_path).suffix.lower()
+            if _suf in SUPPORTED_IMAGE_DROP_EXTENSIONS:
+                self._attach_image_from_source(file_path)
+            elif _suf in TEXT_ATTACH_EXTENSIONS:
+                self._attach_text_file_from_path(file_path)
+            else:
+                self._avisar_no_adjuntable(file_path)
+
+    def _avisar_no_adjuntable(self, ruta: str) -> None:
+        """5-dic: soltar/elegir un archivo que no se puede adjuntar (pdf, zip, exe, carpeta...) ya no pasa en silencio."""
+        en = self._current_lang == "English"
+        nombre = os.path.basename(os.path.normpath(ruta)) or ruta
+        if os.path.isdir(ruta):
+            msg = ("“%s” is a folder: use + > Add folder." if en else "«%s» es una carpeta: usa + > Añadir carpeta.") % nombre
+        else:
+            msg = ("“%s” can't be attached yet (only images and text/code files)." if en
+                   else "«%s» no se puede adjuntar todavía (solo imágenes y archivos de texto o código).") % nombre
+        self._terminal_log(msg, "warn")
+        with contextlib.suppress(Exception):
+            QToolTip.showText(QCursor.pos(), msg, self)
 
     def _clear_attachment(self) -> None:
         """Saca el adjunto pendiente (botón "✕" de la vista previa) sin
@@ -8090,15 +11837,100 @@ class MainWindow(QMainWindow):
         una imagen como un archivo de texto adjuntos -- slot único,
         mutuamente excluyentes (ver _attach_image_from_source /
         _attach_text_file_from_path)."""
-        self._attached_image_path = None
-        self._attached_file_path = None
-        self._attached_file_content = None
-        self.attachment_thumb_label.clear()
-        self.attachment_thumb_label.setVisible(True)
-        self.attachment_type_badge_label.setText("")
-        self.attachment_type_badge_label.setVisible(False)
-        self.attachment_name_label.setText("")
+        for entry in list(self._attachments):
+            chip = entry.get("chip")
+            if chip is not None:
+                self._tray_row.removeWidget(chip)
+                chip.setParent(None)
+                chip.deleteLater()
+        self._attachments = []
+        self._sync_attachment_state()
         self.attachment_preview_container.setVisible(False)
+        self.attachment_preview_container.setMaximumHeight(16777215)
+
+    MAX_ATTACHMENTS = 6
+
+    def _sync_attachment_state(self) -> None:
+        """Mantiene los atributos heredados (primer adjunto de cada tipo)."""
+        first_img = next((a for a in self._attachments if a["kind"] == "image"), None)
+        first_file = next((a for a in self._attachments if a["kind"] == "file"), None)
+        self._attached_image_path = first_img["path"] if first_img else None
+        self._attached_file_path = first_file["path"] if first_file else None
+        self._attached_file_content = first_file["content"] if first_file else None
+
+    def _animate_tray(self, show: bool) -> None:
+        cont = self.attachment_preview_container
+        try:
+            if self._tray_anim is not None:
+                self._tray_anim.stop()
+            if show:
+                if cont.isVisible() and cont.maximumHeight() >= 16777215:
+                    return
+                cont.setMaximumHeight(0)
+                cont.setVisible(True)
+                target = max(cont.sizeHint().height(), 60)
+                anim = QPropertyAnimation(cont, b"maximumHeight", self)
+                anim.setDuration(220)
+                anim.setStartValue(0)
+                anim.setEndValue(target)
+                anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+                anim.finished.connect(
+                    lambda: cont.setMaximumHeight(16777215)
+                )
+            else:
+                anim = QPropertyAnimation(cont, b"maximumHeight", self)
+                anim.setDuration(180)
+                anim.setStartValue(cont.height())
+                anim.setEndValue(0)
+                anim.setEasingCurve(QEasingCurve.Type.InCubic)
+
+                def _hide() -> None:
+                    if not self._attachments:
+                        cont.setVisible(False)
+                        cont.setMaximumHeight(16777215)
+
+                anim.finished.connect(_hide)
+            self._tray_anim = anim
+            anim.start()
+        except Exception:
+            cont.setVisible(bool(show))
+            cont.setMaximumHeight(16777215)
+
+    def _add_attachment(self, kind: str, path: str, name: str, content: Optional[str] = None,
+                        pixmap: Optional["QPixmap"] = None, badge: str = "") -> bool:
+        tr = I18N.get(self._current_lang, I18N["Español"])
+        if len(self._attachments) >= self.MAX_ATTACHMENTS:
+            self._terminal_log(
+                f"M\u00e1ximo {self.MAX_ATTACHMENTS} adjuntos por mensaje.", "warn"
+            )
+            return False
+        chip = AttachmentChip(kind, name, pixmap, badge)
+        chip.remove_requested.connect(self._remove_attachment_chip)
+        self._tray_row.insertWidget(self._tray_row.count() - 1, chip)
+        self._attachments.append(
+            {"kind": kind, "path": path, "name": name, "content": content, "chip": chip}
+        )
+        with contextlib.suppress(Exception):
+            if getattr(self, "panel_progreso", None) is not None:
+                self.panel_progreso.agregar_adjunto(name, path)
+        self._sync_attachment_state()
+        first = len(self._attachments) == 1
+        if first:
+            self._animate_tray(True)
+        chip.animate_in()
+        return True
+
+    def _remove_attachment_chip(self, chip) -> None:
+        def _finish() -> None:
+            self._attachments = [a for a in self._attachments if a.get("chip") is not chip]
+            self._tray_row.removeWidget(chip)
+            chip.setParent(None)
+            chip.deleteLater()
+            self._sync_attachment_state()
+            if not self._attachments:
+                self._animate_tray(False)
+
+        chip.animate_out(_finish)
 
     def _send_message(self) -> None:
         # Guarda de reentrancia (ver el comentario junto a
@@ -8107,14 +11939,43 @@ class MainWindow(QMainWindow):
         # arranca un StreamTurnWorker duplicado para el mismo pedido — se
         # ignora en silencio, sin tocar el input ni el chat.
         if self._is_processing_turn:
+            self._encolar()   # 5-dic: escribir y enviar mientras trabaja = queda en cola
             return
         text = self.input_field.toPlainText().strip()
-        image_path = self._attached_image_path
-        attached_file_path = self._attached_file_path
-        attached_file_content = self._attached_file_content
-        if not text and not image_path and not attached_file_content:
+        _atts = list(self._attachments)
+        image_paths = [a["path"] for a in _atts if a["kind"] == "image"]
+        image_path = image_paths[0] if image_paths else None
+        _file_atts = [a for a in _atts if a["kind"] == "file" and a.get("content")]
+        if not text and not image_paths and not _file_atts:
             return
+        # Sin modo local visible (SHOW_LOCAL=0): si no hay clave de API, avisar en vez de caer a Ollama en silencio.
+        if not SHOW_LOCAL and not getattr(self.orchestrator, "cloud_api_key", None):
+            with contextlib.suppress(Exception):
+                QMessageBox.information(
+                    self, "Falta la clave de API",
+                    "Para usar SovNode necesitas guardar tu clave de API en el panel \"Motor\" "
+                    "(por ejemplo la de Claude). El modo local está oculto por ahora.")
+                return
+        if getattr(self, "_aclar_decidiendo", False):
+            return   # el modelo aun decide si preguntar (1-2 s): no se envia dos veces
+        if getattr(self, "_aclar_card", None) is not None:
+            self._aclar_omitir()  # Enviar de nuevo con la tarjeta abierta = seguir sin las opciones
+            return
+        if (ACL is not None and LJ is not None and not getattr(self, "_aclar_saltar", False)
+                and not _file_atts and not image_paths):
+            try:
+                if self._mostrar_aclaraciones(text):
+                    return
+            except Exception:
+                pass
+        self._aclar_saltar = False
         self._is_processing_turn = True
+        # La memoria del turno es la de la pestaña activa (aunque sea la primera
+        # conversación después de abrir la app).
+        with contextlib.suppress(Exception):
+            if 0 <= self._active_session_index < len(self._chat_sessions):
+                self.orchestrator.set_conversation_session(
+                    self._chat_sessions[self._active_session_index].get("id"))
         self._turn_cost_snapshot_usd = float(
             self.orchestrator.cloud_usage_totals.get("cost_usd", 0.0)
         )
@@ -8130,32 +11991,77 @@ class MainWindow(QMainWindow):
         # el código en el chat.
         orchestrator_text = text
         display_text = text
-        if attached_file_content:
-            _file_name = os.path.basename(attached_file_path)
-            _tagged = (
-                f"[ARCHIVO ADJUNTO: {_file_name}]\n"
-                f"```{Path(attached_file_path).suffix.lstrip('.')}\n"
-                f"{attached_file_content}\n"
-                f"```"
-            )
+        _file_cards = []
+        _fulls = {}   # contenido COMPLETO de los adjuntos largos (a la ventana del chat solo viajan los primeros N caracteres)
+        if _file_atts:
+            _blocks = []
+            for _a in _file_atts:
+                _fname = os.path.basename(_a["path"])
+                _cont = str(_a["content"])
+                try:
+                    _lim = int(os.environ.get("SOVNODE_ATTACH_MAX_CHARS", "24000"))
+                except Exception:
+                    _lim = 24000
+                _nota = ""
+                if _lim > 0 and len(_cont) > _lim:
+                    _nota = (f"\n[AVISO: archivo largo ({len(_cont)} caracteres, ~{len(_cont)//4} tokens). Solo se incluyen los primeros {_lim}; "
+                             f"el resto esta indexado en la memoria del proyecto y se puede buscar. Esto evita reenviar el archivo completo en cada paso.]")
+                    _fulls[_fname] = _cont
+                    _cont = _cont[:_lim]
+                    with contextlib.suppress(Exception):
+                        self._terminal_log(f"Adjunto largo '{_fname}': se envian {_lim} de {len(str(_a['content']))} caracteres (SOVNODE_ATTACH_MAX_CHARS)", "warn")
+                _blocks.append(
+                    f"[ARCHIVO ADJUNTO: {_fname}]\n"
+                    f"```{Path(_a['path']).suffix.lstrip('.')}\n"
+                    f"{_cont}\n"
+                    f"```{_nota}"
+                )
+            _tagged = "\n\n".join(_blocks)
             orchestrator_text = f"{text}\n\n{_tagged}" if text else _tagged
-            display_text = f"📎 {_file_name}\n\n{text}" if text else f"📎 {_file_name}"
+            with contextlib.suppress(Exception):
+                self.orchestrator._adjuntos_completos = _fulls
+            display_text = text  # el archivo se ve como TARJETA sobre el globo, no como texto
+            _file_cards = []
+            for _a in _file_atts:
+                _nm = os.path.basename(_a["path"])
+                _ext = Path(_nm).suffix.lstrip(".").upper()[:4] or "TXT"
+                _kb = len(str(_a.get("content") or "")) / 1024.0
+                _file_cards.append((_nm, f"{_ext} \u00b7 {_kb:.0f} kB" if _kb >= 1 else f"{_ext}", _ext))
 
+        _ex = getattr(self, "_aclar_extra", None)
+        self._aclar_extra = None
+        if _ex:
+            orchestrator_text = f"{orchestrator_text}\n\n{_ex[0]}"
+        self._snap_antes = None
+        self._probar_ofrecido = False
+        if ACL is not None:
+            with contextlib.suppress(Exception):  # siempre: asi tambien se ofrece probar cuando SovNode EDITA un archivo existente
+                self._snap_antes = ACL.instantanea(self.orchestrator.tools.sandbox.root_dir)
+        if getattr(self, "_home_new_pending", False):
+            self._home_new_pending = False
+            self._on_new_tab_clicked_core()
         self._stop_tts()
         self._set_ui_controls_enabled(False)
         self.input_field.clear()
-        self._add_bubble("user", display_text, image_path=image_path)
+        self._add_bubble("user", display_text, image_path=image_path, image_paths=image_paths, file_cards=_file_cards)
         self._clear_attachment()
         if text:
             self._maybe_set_active_tab_title(text)
         self._terminal_log(
             I18N[self._current_lang]["log_sending"].format(text[:50]), "info"
         )
+        with contextlib.suppress(Exception):   # VISIBLE: tiempo total del turno vs. tiempo en llamadas al modelo
+            import cloud_call_recorder as _CCR
+            self._turn_t0 = time.perf_counter()
+            self._turn_s0 = (float(_CCR._SESSION.get("secs", 0.0)), int(_CCR._SESSION.get("calls", 0)))
         if self._advanced_terminal_enabled:
             self._adv_terminal_turn_header(text or "(sin texto)")
 
         self._current_stream_bubble = self._add_bubble("assistant", "")
         self._stream_buffer = ""
+        # El indicador aparece YA (antes salia recien cuando el modelo empezaba, 5-20 s despues, y la pantalla parecia muerta).
+        with contextlib.suppress(Exception):
+            self._on_intent_changed("\u26a1", "Thinking..." if self._current_lang == "English" else "Pensando...")
 
         self.send_button.setVisible(False)
         self.stop_button.setVisible(True)
@@ -8179,11 +12085,15 @@ class MainWindow(QMainWindow):
             # reemplazado.
             self._orphan_turn_worker()
 
+        with contextlib.suppress(Exception):
+            if getattr(self, "pasos_proyecto", None) is not None:
+                self.pasos_proyecto.ocultar()
         self._turn_worker = StreamTurnWorker(
             self.orchestrator, orchestrator_text,
             force_web_search=self._force_web_search,
             lang=self._current_lang,
             image_path=image_path,
+            image_paths=image_paths,
         )
         self._turn_worker.intent_changed.connect(self._on_intent_changed)
         self._turn_worker.web_results_ready.connect(self._on_web_results_ready)
@@ -8191,6 +12101,321 @@ class MainWindow(QMainWindow):
         self._turn_worker.completed.connect(self._on_turn_completed)
         self._turn_worker.log_message.connect(self._on_worker_log_message)
         self._turn_worker.start()
+
+    # ---- Preguntas de aclaración y "probar ahora" (plantillas, $0) ----
+    def _igualar_ancho_chat(self, w) -> None:
+        """Paneles de preguntas / 'probar ahora': mismo ancho que la columna de mensajes, para que se vean unidos al chat."""
+        try:
+            ancho = min(self.chat_scroll.viewport().width() - 30, 860)
+            if ancho > 200:
+                w.setFixedWidth(int(ancho))
+        except Exception:
+            pass
+
+    def _insertar_widget_chat(self, w) -> None:
+        self._hide_memory_bubble()  # la pantalla de inicio tapa el chat: sin esto la tarjeta quedaba invisible
+        item = self.chat_layout.takeAt(self.chat_layout.count() - 1)
+        self.chat_layout.addWidget(w)
+        if item:
+            self.chat_layout.addItem(item)
+        self._scroll_to_bottom(force=True)
+
+    def _quitar_widget_chat(self, w) -> None:
+        with contextlib.suppress(Exception):
+            self.chat_layout.removeWidget(w)
+            w.setParent(None)
+            w.deleteLater()
+
+    def _mostrar_aclaraciones(self, text: str) -> bool:
+        _ult_lane = getattr(self.orchestrator, "_ultimo_archivo_lane", None)
+        try:
+            import libreta as _LBs
+            _ult_lane = (_LBs.ultimo(self.orchestrator.tools.sandbox.root_dir) or {}).get("archivo") or _ult_lane
+        except Exception:
+            pass
+        try:
+            import project_lane as _PLs
+            _es_seg = bool(_ult_lane) and _PLs.es_seguimiento(text)
+        except Exception:
+            _es_seg = False
+        tipo = None if _es_seg else ACL.tipo_pedido(text)
+        if tipo:   # si el pedido habla de un archivo que YA existe (editarlo/convertirlo), no son preguntas de "crear desde cero"
+            try:
+                _root_w = self.orchestrator.tools.sandbox.root_dir
+                if _PLs.objetivo_edicion(text, _PLs.candidatos_edicion(_root_w)):
+                    return False
+            except Exception:
+                pass
+        qs = None
+        if _es_seg:
+            try:
+                _amb = _LBs.ambiguo(self.orchestrator.tools.sandbox.root_dir, text)
+            except Exception:
+                _amb = []
+            if len(_amb) >= 2:
+                _en = self._current_lang == "English"
+                qs = [{"id": "objetivo",
+                       "titulo": "Which file do you mean?" if _en else "¿A cuál archivo te refieres?",
+                       "opciones": [(e["archivo"], "§ARCH:" + e["archivo"]) for e in _amb[:3]]}]
+        if qs is None and self._aclar_modelo_posible(text):
+            return self._aclar_decidir_async(text, tipo)
+        if qs is None:
+            if not tipo:
+                return False
+            qs = ACL.preguntas(tipo, text, self._current_lang)
+        if not qs:
+            return False
+        return self._poner_tarjeta(qs)
+
+    def _aclar_modelo_posible(self, text: str) -> bool:
+        """El modelo decide si preguntar solo con Claude (Anthropic), con clave, y en pedidos de crear que no sean editar un archivo existente."""
+        try:
+            orch = self.orchestrator
+            if not ACL.modelo_activo() or not ACL.vale_llamar(text):
+                return False
+            if str(getattr(orch, "cloud_provider", "")) != str(orch.CLOUD_PROVIDER_ANTHROPIC) or not getattr(orch, "cloud_api_key", None):
+                return False
+            import project_lane as _PLm
+            if _PLm.objetivo_edicion(text, _PLm.candidatos_edicion(orch.tools.sandbox.root_dir)):
+                return False
+            return True
+        except Exception:
+            return False
+
+    def _aclar_decidir_async(self, text: str, tipo) -> bool:
+        orch = self.orchestrator
+        modelo = os.environ.get("SOVNODE_MODELO_ACLAR") or (orch.cloud_model_id if "haiku" in str(getattr(orch, "cloud_model_id", "")).lower() else "claude-haiku-5-5")
+        self._aclar_decidiendo = True
+        w = _AclarWorker(text, self._current_lang, orch.cloud_api_key, modelo)
+        w.listo.connect(lambda res, t=text, tp=tipo: self._aclar_decidido(t, tp, res))
+        self._aclar_worker = w
+        w.start()
+        return True   # se frena el envio; al terminar de decidir se muestra la tarjeta o se envia solo
+
+    def _aclar_decidido(self, text: str, tipo, res) -> None:
+        self._aclar_decidiendo = False
+        self._aclar_worker = None
+        with contextlib.suppress(Exception):
+            if self.input_field.toPlainText().strip() != text.strip():
+                return   # cambiaste el texto mientras tanto: no se envia nada
+        try:
+            if res is None:   # fallo del modelo: reglas de palabras como respaldo
+                qs = ACL.preguntas(tipo, text, self._current_lang) if tipo else []
+            else:
+                qs = res
+            if qs and self._poner_tarjeta(qs):
+                return
+        except Exception:
+            pass
+        self._aclar_saltar = True
+        self._send_message()
+
+    def _poner_tarjeta(self, qs) -> bool:
+        self._aclar_saltar = False
+        card = LJ.PanelPreguntas(qs, self._current_lang, dict(_ACTIVE_THEME), self.chat_scroll.parentWidget())
+        self._igualar_ancho_chat(card)
+        card.confirmado.connect(self._aclar_ok)
+        card.omitido.connect(self._aclar_omitir)
+        self._aclar_card = card
+        self._hide_memory_bubble()
+        clay = self.chat_scroll.parentWidget().layout()
+        clay.insertWidget(clay.indexOf(self.chat_scroll) + 1, card, 0, Qt.AlignmentFlag.AlignHCenter)
+        card.show()
+        card.aparecer()
+        return True
+
+    def _aclar_ok(self, instrucciones, etiquetas) -> None:
+        _ins = list(instrucciones)
+        _obj = next((x[6:] for x in _ins if str(x).startswith("§ARCH:")), None)
+        if _obj:
+            self._probar_modo = None
+            self._aclar_extra = ("[Archivo objetivo: %s]" % _obj, _obj)
+            self._aclar_continuar()
+            return
+        extra = ACL.componer(_ins)
+        self._probar_modo = "si" if "§PROBAR_SI" in _ins else ("no" if "§PROBAR_NO" in _ins else None)
+        self._aclar_extra = (extra, ACL.resumen(list(etiquetas))) if extra else None
+        self._aclar_continuar()
+
+    def _aclar_omitir(self) -> None:
+        self._aclar_extra = None
+        self._probar_modo = None
+        self._aclar_continuar()
+
+    def _aclar_continuar(self) -> None:
+        card = getattr(self, "_aclar_card", None)
+        self._aclar_card = None
+        self._aclar_saltar = True
+        if card is not None:
+            with contextlib.suppress(Exception):
+                card.setParent(None)
+                card.deleteLater()
+        self._send_message()
+
+    def _probar_en_turno(self) -> None:
+        """Con el archivo ya escrito y el turno todavia en curso: abre la vista previa (si ya diste permiso) o pregunta
+        'probar ahora o despues' en el mismo panel de opciones, sin esperar a que termine la explicacion."""
+        if getattr(self, "_probar_ofrecido", False) or ACL is None or LJ is None:
+            return
+        antes = getattr(self, "_snap_antes", None)
+        if antes is None:
+            return
+        try:
+            ruta = ACL.buscar_creado(self.orchestrator.tools.sandbox.root_dir, antes)
+        except Exception:
+            ruta = None
+        if not ruta:
+            return
+        self._probar_ofrecido = True
+        if ARTE_G is not None:   # 5-dic: este camino se saltaba Arte (la galeria quedaba vacia)
+            with contextlib.suppress(Exception):
+                ARTE_G.guardar(ruta)
+        modo = getattr(self, "_probar_modo", None)
+        if modo == "no":
+            return
+        if modo == "si":
+            self._probar_modo = None
+            self._probar_juego(ruta, None)
+            return
+        en = self._current_lang == "English"
+        nombre = os.path.basename(ruta)
+        panel = LJ.PanelPreguntas(
+            [{"id": "probar", "titulo": (f"Do you want to try {nombre} now or later?" if en else f"¿Quieres probar {nombre} ahora o después?"),
+              "opciones": [("Probar ahora" if not en else "Try it now", "§SI"), ("Después" if not en else "Later", "§NO")]}],
+            self._current_lang, dict(_ACTIVE_THEME), self.chat_scroll.parentWidget(),
+            texto_omitir=("Dismiss" if en else "Cerrar"))
+        self._probar_panel = panel
+        self._igualar_ancho_chat(panel)
+
+        def _quitar():
+            with contextlib.suppress(Exception):
+                panel.setParent(None)
+                panel.deleteLater()
+            self._probar_panel = None
+
+        def _ok(ins, _eti):
+            _quitar()
+            if "§SI" in list(ins):
+                self._probar_juego(ruta, None)
+        panel.confirmado.connect(_ok)
+        panel.omitido.connect(_quitar)
+        clay = self.chat_scroll.parentWidget().layout()
+        clay.insertWidget(clay.indexOf(self.chat_scroll) + 1, panel, 0, Qt.AlignmentFlag.AlignHCenter)
+        panel.show()
+        panel.aparecer()
+
+    def _ofrecer_probar(self) -> None:
+        if getattr(self, "_probar_ofrecido", False):
+            self._snap_antes = None
+            self._probar_modo = None
+            return
+        antes = getattr(self, "_snap_antes", None)
+        self._snap_antes = None
+        modo = getattr(self, "_probar_modo", None)
+        self._probar_modo = None
+        if modo == "no":
+            return
+        if antes is None or ACL is None or LJ is None:
+            return
+        try:
+            ruta = ACL.buscar_creado(self.orchestrator.tools.sandbox.root_dir, antes)
+        except Exception:
+            ruta = None
+        if not ruta:
+            return
+        if ARTE_G is not None:  # 4-dic: lo creado se guarda solo en Arte (nunca debe romper el flujo)
+            try:
+                ARTE_G.guardar(ruta)
+            except Exception:
+                pass
+        if modo == "si":  # ya dio permiso en el panel de preguntas
+            self._probar_juego(ruta, None)
+            return
+        card = LJ.TarjetaProbar(os.path.basename(ruta), self._current_lang, dict(_ACTIVE_THEME), self.chat_widget)
+        card.probar.connect(lambda: self._probar_juego(ruta, card))
+        card.luego.connect(lambda: self._quitar_widget_chat(card))
+        self._insertar_widget_chat(card)
+
+    def _abrir_plugins(self) -> None:
+        self._mostrar_vista("plugins")
+
+    def _mostrar_vista(self, nombre: str) -> None:
+        """4-dic: cambia la zona derecha entre el chat, Arte y Plugins (sin abrir ventanas)."""
+        vistas = getattr(self, "_vistas", None)
+        if vistas is None:
+            return
+        try:
+            if nombre == "chat":
+                vistas.setCurrentWidget(self._vista_chat)
+            else:
+                clave = (nombre, self._current_lang, tuple(sorted(_ACTIVE_THEME.items())))
+                pag = self._vista_paginas.get(nombre)
+                if pag is not None and getattr(pag, "_clave_vista", None) != clave:   # cambio el tema o el idioma: se rehace
+                    vistas.removeWidget(pag)
+                    pag.deleteLater()
+                    pag = None
+                if pag is None:
+                    if nombre == "arte" and ARTE_P is not None:
+                        pag = ARTE_P.ArtePagina(self._current_lang, dict(_ACTIVE_THEME))
+                        pag.abrir.connect(lambda ruta: self._probar_juego(ruta, None))
+                        pag.crear.connect(self._crear_desde_arte)
+                    elif nombre == "plugins" and PLG_P is not None:
+                        pag = PLG_P.PluginsDialog(self._current_lang, dict(_ACTIVE_THEME))
+                    else:
+                        return
+                    pag._clave_vista = clave
+                    self._vista_paginas[nombre] = pag
+                    vistas.addWidget(pag)
+                elif nombre == "arte":
+                    pag.recargar()   # lo creado desde la ultima vez
+                vistas.setCurrentWidget(pag)
+            self._vista_actual = nombre
+            sec = _ACTIVE_THEME.get("input", "#212121")
+            for attr, n in (("btn_arte", "arte"), ("btn_plugins", "plugins")):
+                b = getattr(self, attr, None)
+                if b is not None:
+                    b.setStyleSheet(("QPushButton#chatSidebarBtn { background: %s; }" % sec) if n == nombre else "")
+        except Exception as exc:
+            self._add_bubble("assistant", (f"Couldn't open that section: {exc}" if self._current_lang == "English" else f"No pude abrir esa sección: {exc}"), is_error=True)
+
+    def _crear_desde_arte(self, texto: str) -> None:
+        """'Crea algo nuevo' en Arte: chat nuevo con el comienzo del pedido escrito, listo para completar."""
+        self._mostrar_vista("chat")
+        with contextlib.suppress(Exception):
+            self._on_new_tab_clicked()
+        with contextlib.suppress(Exception):
+            self.input_field.setPlainText(texto)
+            self.input_field.setFocus()
+            c = self.input_field.textCursor()
+            c.movePosition(c.MoveOperation.End)
+            self.input_field.setTextCursor(c)
+
+    def _abrir_arte(self) -> None:
+        """Seccion 'Arte' (lo que SovNode creo); 'Abrir' reutiliza la vista previa/lanzador de siempre."""
+        self._mostrar_vista("arte")
+
+    def _probar_juego(self, ruta: str, card) -> None:
+        self._quitar_widget_chat(card)
+        en = self._current_lang == "English"
+        try:
+            _mot = ACL.motor(ruta)
+            _cls = LJ.VentanaVista if _mot in ("html", "texto") else LJ.VentanaJuego
+            v = _cls(ruta, _mot, self._current_lang, dict(_ACTIVE_THEME))
+            self._ventana_juego = v
+            if v.abrir():
+                _es_vista = _mot in ("html", "texto")
+                v.cerrado.connect(lambda: self._add_bubble(
+                    "assistant",
+                    ("Done, you closed the preview. Tell me what to change or improve." if _es_vista else
+                     "Done, you closed the game. Tell me what to change or improve.") if en
+                    else ("Listo, cerraste la vista previa. Dime qué quieres cambiar o mejorar." if _es_vista else
+                          "Listo, cerraste el juego. Dime qué quieres cambiar o mejorar.")))
+            else:
+                self._add_bubble("assistant",
+                                 "Opened in its own window (3D and console programs run outside the SovNode frame)." if en
+                                 else "Lo abrí en su propia ventana (los programas 3D y de consola van fuera del marco de SovNode).")
+        except Exception as exc:
+            self._add_bubble("assistant", f"No pude abrir el juego: {exc}", is_error=True)
 
     def _orphan_turn_worker(self) -> None:
         """
@@ -8294,6 +12519,8 @@ class MainWindow(QMainWindow):
             self._turn_worker = None
             self._is_processing_turn = False
             self._set_ui_controls_enabled(True)
+            with contextlib.suppress(Exception):
+                self._cola_a_la_caja()
 
             self.processing_timer.stop()
             self._render_timer.stop()
@@ -8371,6 +12598,13 @@ class MainWindow(QMainWindow):
                 color, border = theme["success"], theme["success"]
                 bg = _rgba(theme["success"], 0.14)
 
+        if theme.get("minimal"):
+            _flat = color if color in (theme["danger"], theme["warning"]) else theme["secondary"]
+            self.header_cost_badge.setStyleSheet(
+                f"color:{_flat}; font-size:11px; font-weight:500; background:transparent; border:none; padding:0 8px;"
+            )
+            self.header_cost_badge.setToolTip(tr["header_cost_badge_tooltip"])
+            return
         self.header_cost_badge.setStyleSheet(
             f"color:{color}; font-size:10px; font-weight:800; "
             f"background-color:{bg}; "
@@ -8411,6 +12645,11 @@ class MainWindow(QMainWindow):
 
         if mode == "live":
             self.header_status.setText(tr["web_badge_live"])
+            if theme.get("minimal"):
+                self.header_status.setStyleSheet(
+                    f"color:{theme['success']}; font-size:11px; background:transparent; border:none; padding:0 8px;")
+                self.header_status.setVisible(True)
+                return
             self.header_status.setStyleSheet(
                 f"color:{theme['success']}; font-size:10px; font-weight:800; "
                 f"background-color:{_rgba(theme['success'], 0.14)}; "
@@ -8420,6 +12659,11 @@ class MainWindow(QMainWindow):
             self.header_status.setVisible(True)
         elif mode == "local":
             self.header_status.setText(tr["web_badge_local"])
+            if theme.get("minimal"):
+                self.header_status.setStyleSheet(
+                    f"color:{theme['secondary']}; font-size:11px; background:transparent; border:none; padding:0 8px;")
+                self.header_status.setVisible(True)
+                return
             self.header_status.setStyleSheet(
                 f"color:{theme['secondary']}; font-size:10px; font-weight:700; "
                 f"background-color:{theme['input']}; "
@@ -8431,13 +12675,34 @@ class MainWindow(QMainWindow):
             self.header_status.setVisible(False)
 
     def _on_turn_completed(self, trace: Any, error_msg: str) -> None:
+        # Con la pregunta "¿probar ahora o despues?" abierta, la respuesta final espera a que se conteste (max. 2 min).
+        if getattr(self, "_probar_panel", None) is not None:
+            _n = getattr(self, "_tc_espera", 0)
+            if _n < 480:
+                self._tc_espera = _n + 1
+                QTimer.singleShot(250, lambda: self._on_turn_completed(trace, error_msg))
+                return
+            with contextlib.suppress(Exception):
+                self._probar_panel.setParent(None)
+                self._probar_panel.deleteLater()
+            self._probar_panel = None
+        self._tc_espera = 0
+        with contextlib.suppress(Exception):
+            if getattr(self, "pasos_proyecto", None) is not None:
+                self.pasos_proyecto.cerrar(error=bool(error_msg))
         self.processing_timer.stop()
         self._refresh_cloud_usage_label()
         self._render_timer.stop()
         self._flush_stream_buffer()
         if self._current_stream_bubble:
             self._current_stream_bubble.force_flush_render()
-        self._remove_thinking_widget()
+        _tw = self._thinking_widget
+        self._remove_thinking_widget(keep=True)
+        try:
+            if self._current_stream_bubble is not None and _tw is not None:
+                self._current_stream_bubble.set_generation_seconds(getattr(_tw, "_final_elapsed", 0) or 0)
+        except Exception:
+            pass
         _turn_cost_delta_usd = max(
             0.0,
             float(self.orchestrator.cloud_usage_totals.get("cost_usd", 0.0))
@@ -8448,6 +12713,8 @@ class MainWindow(QMainWindow):
             self._adv_terminal_turn_footer(_turn_cost_delta_usd)
         self._is_processing_turn = False
         self._set_ui_controls_enabled(True)
+        if getattr(self, "_cola", None):   # 5-dic: el mensaje que se escribio mientras trabajaba
+            QTimer.singleShot(700, self._enviar_siguiente_en_cola)
 
         self.processing_label.setText("")
         self.stop_button.setVisible(False)
@@ -8486,6 +12753,31 @@ class MainWindow(QMainWindow):
                     I18N[self._current_lang]["log_turn_completed"].format(model_name),
                     "ok",
                 )
+                with contextlib.suppress(Exception):
+                    import cloud_call_recorder as _CCR
+                    _tot = time.perf_counter() - float(getattr(self, "_turn_t0", 0) or 0)
+                    _llm = float(_CCR._SESSION.get("secs", 0.0)) - self._turn_s0[0]
+                    _n = int(_CCR._SESSION.get("calls", 0)) - self._turn_s0[1]
+                    self._terminal_log("[TIEMPO] turno %.0f s en total: %.0f s esperando al modelo (%d llamadas) y %.0f s en el resto (Python, disco, pantalla, voz)" % (_tot, _llm, _n, max(0.0, _tot - _llm)), "info")
+        if not error_msg:
+            QTimer.singleShot(400, self._ofrecer_probar)
+
+    def _zoom_chat(self, direction: int) -> None:
+        """Ctrl + rueda: acerca (+1) o aleja (-1) el texto del chat. Se recuerda en .sovnode_zoom del usuario."""
+        try:
+            z = _UIZ.CHAT_ZOOM[0] + (0.1 if direction > 0 else -0.1)
+            _UIZ.CHAT_ZOOM[0] = round(max(_UIZ.CHAT_ZOOM_MIN, min(_UIZ.CHAT_ZOOM_MAX, z)), 2)
+            self._apply_theme(self._theme_name)             # recalcula el tamano del texto del asistente
+            for tb in self.chat_scroll.findChildren(AutoResizingTextBrowser):
+                _estilo_texto_chat(tb)          # tu mensaje, el de la IA y los errores: todos al mismo zoom
+                tb.update_height()
+            try:
+                with open(os.path.join(os.path.expanduser("~"), ".sovnode_zoom"), "w", encoding="utf-8") as fh:
+                    fh.write(str(_UIZ.CHAT_ZOOM[0]))
+            except Exception:
+                pass
+        except Exception:
+            pass
 
     def _apply_theme(self, theme_name: str) -> None:
         if theme_name in THEMES:
@@ -8498,6 +12790,18 @@ class MainWindow(QMainWindow):
             _ACTIVE_THEME.update(theme)
 
             self._refresh_themed_icons(theme)
+            if hasattr(self, "title_bar"):
+                self.title_bar.apply_theme(theme)
+            for _pw in (getattr(self, "boton_progreso", None), getattr(self, "panel_progreso", None)):
+                if _pw is not None:
+                    with contextlib.suppress(Exception):
+                        _pw.apply_theme(theme)
+            with contextlib.suppress(Exception):
+                self._actualizar_carpetas_ui()
+            if getattr(self, "_settings_dialog", None) is not None:
+                TBAR.restyle_soft(self._settings_dialog, theme)
+            if hasattr(self, "local_models_panel"):
+                self.local_models_panel.apply_theme(theme)
 
             if hasattr(self, "_node_status_key"):
                 self._set_node_status_color(self._node_status_key)
@@ -8543,6 +12847,9 @@ class MainWindow(QMainWindow):
         neutral = theme["secondary"]
         _ICON_SIZE_PX = 16
 
+        _w = getattr(self, "_chat_panel_widgets", None)
+        if _w:
+            _w[3].setIcon(icons.icon("gear", neutral, 16))
         if hasattr(self, "btn_config"):
             self.btn_config.setIcon(icons.icon("gear", neutral, 20))
             self.btn_config.setIconSize(QSize(20, 20))
@@ -8566,11 +12873,14 @@ class MainWindow(QMainWindow):
             self.btn_download_model.setIcon(icons.icon("download", neutral, _ICON_SIZE_PX))
             self.btn_download_model.setIconSize(QSize(_ICON_SIZE_PX, _ICON_SIZE_PX))
         if hasattr(self, "btn_toggle_terminal"):
-            self.btn_toggle_terminal.setIcon(icons.icon("terminal", theme["success"], 15))
+            self.btn_toggle_terminal.setIcon(icons.icon("terminal", neutral if theme.get("minimal") else theme["success"], 15))
             self.btn_toggle_terminal.setIconSize(QSize(15, 15))
         if hasattr(self, "stop_button"):
-            self.stop_button.setIcon(icons.icon("stop", theme["danger"], 14))
-            self.stop_button.setIconSize(QSize(14, 14))
+            with contextlib.suppress(Exception):
+                self._estilo_boton_caja()   # 4-dic: flecha / cuadrado con los colores del tema nuevo
+            with contextlib.suppress(Exception):
+                self._pintar_chip_carpeta()
+                self._pintar_cola()
 
     def _create_tray_icon(self) -> None:
         self.tray_icon = QSystemTrayIcon(self)
@@ -8624,19 +12934,26 @@ class MainWindow(QMainWindow):
             return
 
         def _force_scroll():
-            if self.chat_widget:
-                self.chat_widget.adjustSize()
+            # Sin adjustSize(): forzaba un layout sintetico de TODO el chat
+            # (cientos de widgets + stylesheet enorme) y congelaba la UI
+            # varios segundos. El layout normal ya actualiza el maximo.
             scrollbar = self.chat_scroll.verticalScrollBar()
             scrollbar.setValue(scrollbar.maximum())
 
-        _force_scroll()
-        QTimer.singleShot(10, _force_scroll)
+        if os.environ.get("SOVNODE_OLD_SCROLL", "0") == "1":
+            if self.chat_widget:
+                self.chat_widget.adjustSize()
+            _force_scroll()
+        QTimer.singleShot(0, _force_scroll)
+        QTimer.singleShot(40, _force_scroll)
         if force:
-            QTimer.singleShot(60, _force_scroll)
+            QTimer.singleShot(120, _force_scroll)
 
     def _flush_stream_buffer(self) -> None:
         if not self._stream_buffer:
             return
+        if getattr(self, "_probar_panel", None) is not None:
+            return  # la pregunta "¿probar ahora?" esta abierta: la respuesta espera
 
         chunk = self._stream_buffer
         self._stream_buffer = ""
@@ -8657,7 +12974,10 @@ class MainWindow(QMainWindow):
         is_error: bool = False,
         is_warning: bool = False,
         image_path: Optional[str] = None,
+        image_paths: Optional[List[str]] = None,
+        file_cards: Optional[List[Tuple[str, str, str]]] = None,
     ) -> MessageBubble:
+        self._hide_memory_bubble()
         timestamp = datetime.now().strftime("%H:%M")
         bubble = MessageBubble(
             sender=sender,
@@ -8669,6 +12989,8 @@ class MainWindow(QMainWindow):
             lang=self._current_lang,
             parent=self.chat_widget,
             image_path=image_path,
+            image_paths=image_paths,
+            file_cards=file_cards,
         )
         bubble.tts_requested.connect(self._play_tts)
         bubble.tts_stop_requested.connect(self._stop_tts)
@@ -8687,12 +13009,78 @@ class MainWindow(QMainWindow):
 
         item = self.chat_layout.takeAt(self.chat_layout.count() - 1)
         self.chat_layout.addWidget(bubble)
+        appear_bubble(bubble)
         if item:
             self.chat_layout.addItem(item)
 
         self._refresh_bubble_widths()
         self._scroll_to_bottom()
         return bubble
+
+    # ---- Soltar archivos en toda la ventana ----
+    def _drop_files_ok(self, mime) -> bool:
+        if not mime.hasUrls():
+            return False
+        return any(u.isLocalFile() for u in mime.urls())   # 5-dic: cualquier archivo; lo no adjuntable se avisa
+
+    def _show_drop_overlay(self, show: bool) -> None:
+        ov = getattr(self, "_drop_overlay", None)
+        if ov is None:
+            if not show:
+                return
+            ov = QLabel("Suelta para adjuntar" if self._current_lang != "English" else "Drop to attach", self)
+            ov.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            ov.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            acc = _ACTIVE_THEME.get("accent", "#00e5ff")
+            ov.setStyleSheet(
+                f"background: rgba(0,0,0,150); color: {acc}; font-size: 22px; font-weight: bold;"
+                f"border: 2px dashed {acc}; border-radius: 16px; margin: 12px;"
+            )
+            self._drop_overlay = ov
+        if show:
+            ov.setGeometry(self.rect())
+            ov.raise_()
+            ov.show()
+        else:
+            ov.hide()
+
+    def dragEnterEvent(self, event) -> None:
+        if self._drop_files_ok(event.mimeData()):
+            event.acceptProposedAction()
+            self._show_drop_overlay(True)
+            return
+        super().dragEnterEvent(event)
+
+    def dragLeaveEvent(self, event) -> None:
+        self._show_drop_overlay(False)
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event) -> None:
+        self._show_drop_overlay(False)
+        if not event.mimeData().hasUrls():
+            super().dropEvent(event)
+            return
+        if getattr(self, "_vista_actual", "chat") != "chat":   # 5-dic: soltado en Arte/Plugins -> vuelve al chat con el adjunto
+            with contextlib.suppress(Exception):
+                self._mostrar_vista("chat")
+        for url in event.mimeData().urls():
+            if not url.isLocalFile():
+                continue
+            fp = Path(url.toLocalFile())
+            suf = fp.suffix.lower()
+            if fp.is_dir():
+                self._avisar_no_adjuntable(str(fp))
+            elif suf in SUPPORTED_IMAGE_DROP_EXTENSIONS:
+                self.input_field.image_path_pasted.emit(str(fp))
+            elif suf in TEXT_ATTACH_EXTENSIONS:
+                self.input_field.text_file_attached.emit(str(fp))
+                if suf in SUPPORTED_DROP_EXTENSIONS:
+                    self.input_field.file_dropped.emit(str(fp))
+            else:
+                self._avisar_no_adjuntable(str(fp))
+        event.acceptProposedAction()
+        with contextlib.suppress(Exception):
+            self.input_field.setFocus()
 
     def changeEvent(self, event) -> None:
         super().changeEvent(event)
@@ -8778,6 +13166,11 @@ class MainWindow(QMainWindow):
             with contextlib.suppress(Exception):
                 _get_cached_whisper_model()
 
+        # MEDIDO (2026-11-19): con la RAM al 94-97% cada congelamiento era de 8-14 s. El modelo de voz (varios cientos de
+        # MB) se cargaba al abrir aunque no se usara la voz. Ahora se carga la primera vez que grabas.
+        # SOVNODE_WARM_WHISPER=1 vuelve al precalentado.
+        if os.environ.get("SOVNODE_WARM_WHISPER", "0").strip() != "1":
+            return
         threading.Thread(target=_warm_up, daemon=True, name="WhisperWarmUp").start()
 
     def _toggle_tts_enabled(self) -> None:
@@ -8888,6 +13281,16 @@ def _configure_logging() -> None:
 
 
 def main() -> int:
+    # Si SovNode se cierra de golpe (fallo nativo, sin traceback de Python), esto deja el rastro en logs/crash_nativo.log.
+    try:
+        import faulthandler
+        os.makedirs("logs", exist_ok=True)
+        _crash_fh = open(os.path.join("logs", "crash_nativo.log"), "a", buffering=1)
+        _crash_fh.write("\n=== SovNode arranco %s ===\n" % time.strftime("%Y-%m-%d %H:%M:%S"))
+        faulthandler.enable(_crash_fh, all_threads=True)
+        globals()["_CRASH_FH"] = _crash_fh
+    except Exception:
+        pass
     _configure_logging()
 
     try:
@@ -8896,9 +13299,40 @@ def main() -> int:
     except Exception:
         pass
 
-    app = QApplication(sys.argv)
+    # EXPERIMENTO (apagado por defecto): que Qt componga la ventana con la tarjeta de video (Direct3D 11) en vez del
+    # procesador. SOVNODE_GPU_UI=1 lo prende. Ayuda al DIBUJO, no al calculo de estilos/diseño.
+    if os.environ.get("SOVNODE_GPU_UI", "0").strip() == "1":
+        os.environ.setdefault("QT_WIDGETS_RHI", "1")
+        os.environ.setdefault("QT_WIDGETS_RHI_BACKEND", "d3d11")
+    app = _SovApp(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setOrganizationName("SovNode")
+
+    # Detector de "ventana fantasma": registra en logs/ventana_fantasma.log toda ventana EXTRA (no la principal) que se muestra,
+    # con su clase y la pila de quien la mostro. SOVNODE_GHOST_LOG=0 lo apaga.
+    if os.environ.get("SOVNODE_GHOST_LOG", "1").strip() != "0":
+        try:
+            from PyQt6.QtCore import QObject as _QO, QEvent as _QE
+
+            class _GhostWindowLogger(_QO):
+                def eventFilter(self, obj, ev):
+                    try:
+                        if ev.type() == _QE.Type.Show and obj.isWidgetType() and obj.isWindow() \
+                                and obj.__class__.__name__ != "MainWindow":
+                            import traceback as _tb
+                            with open(os.path.join("logs", "ventana_fantasma.log"), "a", encoding="utf-8") as _f:
+                                _f.write("\n=== %s  ventana: %s  objectName=%r  tamano=%sx%s ===\n" % (
+                                    time.strftime("%H:%M:%S"), obj.__class__.__name__, obj.objectName(), obj.width(), obj.height()))
+                                _f.write("".join(_tb.format_stack(limit=9)))
+                    except Exception:
+                        pass
+                    return False
+
+            _ghost = _GhostWindowLogger(app)
+            app.installEventFilter(_ghost)
+            app._ghost_logger = _ghost
+        except Exception:
+            pass
 
     global _RESOLVED_FONT_FAMILY
     _RESOLVED_FONT_FAMILY = load_app_fonts()
@@ -8911,6 +13345,41 @@ def main() -> int:
 
     window = MainWindow()
     window.show()
+    with contextlib.suppress(Exception):   # 3-dic: detector de tirones (SOVNODE_LAG=1) -> logs/lag.txt
+        from lag_detector import instalar as _lag
+        _lag(app, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "logs"))
+
+    if os.environ.get("SOVNODE_PREWARM", "1") == "1":
+        def _prewarm_ui() -> None:
+            # El 1er mensaje tras abrir la app congelaba 8-14 s: la primera vez
+            # que se pintan burbujas/estilos/fuentes Qt compila el stylesheet y
+            # llena la cache de glifos. Lo hacemos ahora, en reposo y sin
+            # mostrar nada (widgets hijos ocultos + grab()).
+            _t0 = time.perf_counter()
+            try:
+                _lang = getattr(window, "_current_lang", "Español")
+                _md = ("Texto **negrita** y *cursiva* con `codigo`.\n\n- punto uno\n- punto dos\n\n"
+                       "```python\nprint('hola')\n```\n")
+                _ws = []
+                for _snd in ("user", "assistant"):
+                    _w = MessageBubble(_snd, _md, "00:00", lang=_lang, parent=window)
+                    _w.setGeometry(0, 0, 720, 400)
+                    _ws.append(_w)
+                _th = ThinkingWidget(window)
+                _th.setGeometry(0, 0, 720, 120)
+                _ws.append(_th)
+                for _w in _ws:
+                    _w.ensurePolished()
+                    _w.grab()
+                    _w.deleteLater()
+            except Exception:
+                pass
+            try:
+                print("[prewarm] UI precalentada en %.0f ms" % ((time.perf_counter() - _t0) * 1000))
+            except Exception:
+                pass
+
+        QTimer.singleShot(1800, _prewarm_ui)
 
     return app.exec()
 
