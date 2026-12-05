@@ -26,8 +26,16 @@ import math
 import re
 import sqlite3
 import time
+import uuid
 from pathlib import Path
 from typing import List, Dict, Any, Optional
+
+
+_FTS_STOPWORDS = frozenset(
+    "como cual cuales cuando donde quien quienes que para por con sin una uno unos unas los las del dos mis tus sus "
+    "esto esta este eso esa ese hay fue era son soy eres the and for you your what who how when where which with "
+    "mas muy pero porque sobre entre desde hasta tambien dime dijiste dije".split()
+)
 
 
 def _sanitize_fts_query(query: str) -> str:
@@ -59,6 +67,12 @@ class MemoryGraph:
     def __init__(self, db_path: str | Path = "sovnode_memory.db") -> None:
         self.db_path = Path(db_path)
         self._init_db()
+        # MEMORIA POR CONVERSACION (18 nov 2026): cada turno se guarda con el id de su
+        # conversacion y solo se leen los de la conversacion activa. Al abrir la app se
+        # empieza una conversacion nueva: las anteriores quedan guardadas pero no se usan.
+        # Lo unico compartido entre conversaciones es la MEMORIA GENERAL (global_memories),
+        # que solo se llena cuando el usuario pide "recuerda ...".
+        self.session_id = "s_" + uuid.uuid4().hex[:12]
 
     def clear(self) -> None:
         """
@@ -82,6 +96,45 @@ class MemoryGraph:
             cursor.execute("DELETE FROM reasoning_lessons_fts")
             cursor.execute("DELETE FROM semantic_cache")
             conn.commit()
+
+    def clear_volatile(self) -> None:
+        """Lo que NO debe pasar de una conversacion a otra (cache de respuestas, busquedas
+        web guardadas, lecciones). NO borra los turnos: esos quedan en su conversacion."""
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            for t in ("web_knowledge", "web_knowledge_fts", "reasoning_lessons",
+                      "reasoning_lessons_fts", "semantic_cache"):
+                try:
+                    cursor.execute(f"DELETE FROM {t}")
+                except sqlite3.OperationalError:
+                    pass
+            conn.commit()
+
+    # -- memoria general (compartida por todas las conversaciones) --------
+    def add_global_memory(self, text: str) -> None:
+        text = (text or "").strip()
+        if not text:
+            return
+        with self._get_connection() as conn:
+            conn.execute("INSERT INTO global_memories (text, created_at) VALUES (?, ?)", (text[:4000], time.time()))
+            conn.commit()
+
+    def list_global_memories(self, limit: int = 30) -> List[str]:
+        try:
+            with self._get_connection() as conn:
+                rows = conn.execute(
+                    "SELECT text FROM global_memories ORDER BY created_at DESC LIMIT ?", (limit,)
+                ).fetchall()
+            return [r[0] for r in reversed(rows)]
+        except sqlite3.OperationalError:
+            return []
+
+    def clear_global_memories(self) -> int:
+        with self._get_connection() as conn:
+            n = conn.execute("SELECT COUNT(*) FROM global_memories").fetchone()[0]
+            conn.execute("DELETE FROM global_memories")
+            conn.commit()
+        return int(n)
 
     def _get_connection(self) -> sqlite3.Connection:
         """
@@ -125,6 +178,18 @@ class MemoryGraph:
                 CREATE VIRTUAL TABLE IF NOT EXISTS turns_fts USING fts5(
                     turn_id UNINDEXED,
                     content
+                )
+            """)
+            try:
+                cursor.execute("ALTER TABLE conversation_turns ADD COLUMN session_id TEXT NOT NULL DEFAULT ''")
+            except sqlite3.OperationalError:
+                pass  # la columna ya existe
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_turns_session ON conversation_turns(session_id, timestamp)")
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS global_memories (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    text TEXT NOT NULL,
+                    created_at REAL NOT NULL
                 )
             """)
 
@@ -226,8 +291,8 @@ class MemoryGraph:
         with self._get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(
-                "INSERT INTO conversation_turns (id, role, content, timestamp) VALUES (?, ?, ?, ?)",
-                (turn_id, role, content, now)
+                "INSERT INTO conversation_turns (id, role, content, timestamp, session_id) VALUES (?, ?, ?, ?, ?)",
+                (turn_id, role, content, now, self.session_id)
             )
             cursor.execute(
                 "INSERT INTO turns_fts (turn_id, content) VALUES (?, ?)",
@@ -241,18 +306,27 @@ class MemoryGraph:
         if not clean_query:
             return []
 
+        def _run(cursor, q):
+            cursor.execute("""
+                SELECT t.role, t.content 
+                FROM conversation_turns t
+                JOIN turns_fts f ON t.id = f.turn_id
+                WHERE turns_fts MATCH ? AND t.session_id = ?
+                ORDER BY rank
+                LIMIT ?
+            """, (q, self.session_id, limit))
+            return cursor.fetchall()
+
         with self._get_connection() as conn:
             cursor = conn.cursor()
             try:
-                cursor.execute("""
-                    SELECT t.role, t.content 
-                    FROM conversation_turns t
-                    JOIN turns_fts f ON t.id = f.turn_id
-                    WHERE turns_fts MATCH ?
-                    ORDER BY rank
-                    LIMIT ?
-                """, (clean_query, limit))
-                results = cursor.fetchall()
+                results = _run(cursor, clean_query)  # todas las palabras (AND), como antes
+                if not results:
+                    # Una pregunta natural ("como se llama mi gato?") casi nunca tiene TODAS sus palabras en el mensaje
+                    # original ("tengo un gato que se llama Mochi"): se reintenta con las palabras distintivas (OR, por relevancia).
+                    words = [w for w in clean_query.split() if len(w) >= 3 and w.lower() not in _FTS_STOPWORDS]
+                    if words:
+                        results = _run(cursor, " OR ".join(dict.fromkeys(words)))
                 return [f"{row['role'].capitalize()}: {row['content']}" for row in results]
             except sqlite3.OperationalError:
                 return []
@@ -263,8 +337,9 @@ class MemoryGraph:
             cursor = conn.cursor()
             cursor.execute("""
                 SELECT role, content FROM conversation_turns
+                WHERE session_id = ?
                 ORDER BY timestamp DESC LIMIT ?
-            """, (limit,))
+            """, (self.session_id, limit))
             rows = cursor.fetchall()
             return [f"{row['role'].capitalize()}: {row['content']}" for row in reversed(rows)]
 

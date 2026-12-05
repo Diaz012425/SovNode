@@ -1,0 +1,43 @@
+# generado por preparar_github.py
+__pycache__/
+*.py[co]
+venv/
+.venv/
+build/
+dist/
+# memoria, indices y registros del usuario
+*.db
+*.db-*
+*.wal
+*.faiss
+*.meta.json
+*.log
+*.jsonl
+logs/
+cloud_raw/
+capturas/
+arte/
+plugins/
+projecto/
+*_out/
+# respaldos de parches
+*.bak*
+*.pre_*
+*.orig
+_backups/
+_deploy_*/
+_patch_*/
+# herramientas locales (no van al repo)
+Limpiar carpeta de GitHub.bat
+Crear carpeta limpia para GitHub.bat
+preparar_github.py
+bench_*.py
+test_*.py
+tests/
+fixtures/
+# lo que escribe el modelo
+workspace/*
+!workspace/.gitkeep
+# lo que deja build.py
+*.zip
+*.exe

@@ -77,6 +77,7 @@ Alcance honesto (deliberadamente chico, para no prometer de más):
 """
 
 from __future__ import annotations
+import os
 
 import contextlib
 import itertools
@@ -675,12 +676,26 @@ class FormulaSynthesizer(threading.Thread):
 
         while self._running:
             if pause_event is not None:
+                # Event.wait() sobre un evento YA activado vuelve al instante:
+                # durante un turno el bucle giraba al 100% reteniendo el GIL
+                # (2 nucleos, UI congelada). Si esta activado, dormimos de verdad.
+                if pause_event.is_set():
+                    time.sleep(0.5)
+                    continue
                 pause_event.wait(timeout=self.interval)
             else:
                 time.sleep(self.interval)
 
             if getattr(self.orchestrator, "_is_processing_turn", False):
                 continue
+            # Modo local: cada propuesta carga el modelo 0.5B y saca al 7B de la memoria de video (10-16 s de recarga
+            # en el siguiente mensaje, medido). SOVNODE_LOCAL_FORMULAS=1 lo vuelve a encender.
+            try:
+                if (self.orchestrator._local_profile_active()
+                        and os.environ.get("SOVNODE_LOCAL_FORMULAS", "0").strip() != "1"):
+                    continue
+            except Exception:
+                pass
 
             llm_lock = getattr(self.orchestrator, "_llm_lock", None)
             if llm_lock is not None:

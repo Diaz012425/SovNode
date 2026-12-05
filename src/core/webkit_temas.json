@@ -1,0 +1,50 @@
+{
+"crema": {
+"marca": "#3B2417",
+"sobre_marca": "#FFFFFF"
+},
+"bosque": {
+"marca": "#24453A",
+"sobre_marca": "#FFFFFF"
+},
+"oceano": {
+"marca": "#0E4D64",
+"sobre_marca": "#FFFFFF"
+},
+"pastel": {
+"marca": "#B0124F",
+"sobre_marca": "#FFFFFF"
+},
+"tecno": {
+"marca": "#3730A3",
+"sobre_marca": "#FFFFFF"
+},
+"sobrio": {
+"marca": "#1F2A44",
+"sobre_marca": "#FFFFFF"
+},
+"salud": {
+"marca": "#0F5E6B",
+"sobre_marca": "#FFFFFF"
+},
+"energia": {
+"marca": "#111111",
+"sobre_marca": "#FFFFFF"
+},
+"floral": {
+"marca": "#6D3B5B",
+"sobre_marca": "#FFFFFF"
+},
+"tierra": {
+"marca": "#5A3E2B",
+"sobre_marca": "#FFFFFF"
+},
+"noche": {
+"marca": "#7DD3FC",
+"sobre_marca": "#06131F"
+},
+"grafito": {
+"marca": "#E2C27D",
+"sobre_marca": "#1A1408"
+}
+}

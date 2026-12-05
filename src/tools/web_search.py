@@ -1836,6 +1836,11 @@ def search_web(
         return []
 
     raw_q = str(query or "").strip()
+    try:   # 2-dic: panel "Progreso" -> "Usado en esta sesion: Busqueda web"
+        import sesion_eventos as _SEV
+        _SEV.avisar("busqueda", consulta=raw_q)
+    except Exception:
+        pass
 
     _emit_log(
         log_cb,

@@ -775,10 +775,13 @@ class IntentRouter:
             tags.append(SignalTag.FACTUAL_ENUMERATION)
             score += self.WEIGHT_FACTUAL_ENUMERATION
 
+        # un ARCHIVO ADJUNTO no cuenta para "descubrir una formula": solo lo que escribe el usuario (28 nov: un .md adjunto
+        # con la palabra "formula" desviaba "mejora la pagina..." al atajo de formulas y bloqueaba los carriles)
+        _fd_text = lowered.split("[archivo adjunto", 1)[0]
         if (
-            self._FORMULA_DISCOVERY_VERB_RE.search(lowered)
-            and self._FORMULA_DISCOVERY_NOVELTY_RE.search(lowered)
-            and self._FORMULA_DISCOVERY_NOUN_RE.search(lowered)
+            self._FORMULA_DISCOVERY_VERB_RE.search(_fd_text)
+            and self._FORMULA_DISCOVERY_NOVELTY_RE.search(_fd_text)
+            and self._FORMULA_DISCOVERY_NOUN_RE.search(_fd_text)
         ):
             tags.append(SignalTag.FORMULA_DISCOVERY)
             score += self.WEIGHT_FORMULA_DISCOVERY

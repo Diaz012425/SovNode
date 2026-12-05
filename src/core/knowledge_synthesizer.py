@@ -173,6 +173,12 @@ class KnowledgeSynthesizer(threading.Thread):
 
         while self._running:
             if pause_event is not None:
+                # Event.wait() sobre un evento YA activado vuelve al instante:
+                # durante un turno el bucle giraba al 100% reteniendo el GIL
+                # (2 nucleos, UI congelada). Si esta activado, dormimos de verdad.
+                if pause_event.is_set():
+                    time.sleep(0.5)
+                    continue
                 pause_event.wait(timeout=self.interval)
             else:
                 time.sleep(self.interval)

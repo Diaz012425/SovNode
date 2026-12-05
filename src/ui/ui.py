@@ -77,6 +77,39 @@ class ChatDropArea(QScrollArea):
         super().__init__(parent)
         self.setAcceptDrops(True)
 
+# Zoom del chat (Ctrl + rueda). Un solo valor compartido: ui.CHAT_ZOOM[0]. 1.0 = tamano normal.
+CHAT_ZOOM = [1.0]
+CHAT_ZOOM_MIN, CHAT_ZOOM_MAX = 0.7, 2.0
+try:   # recordar el zoom entre sesiones
+    import os as _os
+    with open(_os.path.join(_os.path.expanduser("~"), ".sovnode_zoom"), encoding="utf-8") as _fh:
+        CHAT_ZOOM[0] = max(CHAT_ZOOM_MIN, min(CHAT_ZOOM_MAX, float(_fh.read().strip())))
+except Exception:
+    pass
+
+
+def chat_px(base: int) -> int:
+    """Tamano en px de una fuente base (14, 17...) con el zoom actual."""
+    return max(8, int(round(base * CHAT_ZOOM[0])))
+
+
+def _ctrl_wheel_zoom(widget, event) -> bool:
+    """Si es Ctrl+rueda, pide a la ventana principal acercar/alejar el chat. Devuelve True si lo manejo."""
+    try:
+        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            win = widget.window()
+            fn = getattr(win, "_zoom_chat", None)
+            if fn is not None:
+                dy = event.angleDelta().y()
+                if dy:
+                    fn(1 if dy > 0 else -1)
+                event.accept()
+                return True
+    except Exception:
+        pass
+    return False
+
+
 class AutoResizingTextBrowser(QTextBrowser):
     """ES: QTextBrowser sin scrollbars propias que ajusta su alto al contenido renderizado.
     EN: QTextBrowser with no scrollbars of its own that resizes its height to fit rendered content."""
@@ -86,7 +119,7 @@ class AutoResizingTextBrowser(QTextBrowser):
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.document().setDocumentMargin(0)
-        self.setStyleSheet("background: transparent; border: none; color: #FFFFFF; font-size: 14px;")
+        self.setStyleSheet("background: transparent; border: none; color: #FFFFFF; font-size: %dpx;" % chat_px(14))
         # BLINDAJE (pedido explícito del usuario, 2026-09-15 -- "en la
         # captura se ve como los codigos no tienen cuadro de texto
         # especial de tipo script"): `setMarkdown()` ya convierte
@@ -105,6 +138,11 @@ class AutoResizingTextBrowser(QTextBrowser):
             "code { background-color: #2A2E3A; color: #E6E8EC; "
             "font-family: Consolas, 'Courier New', monospace; }"
         )
+
+    def wheelEvent(self, event) -> None:
+        if _ctrl_wheel_zoom(self, event):
+            return
+        super().wheelEvent(event)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)

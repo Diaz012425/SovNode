@@ -59,7 +59,7 @@ except ImportError:
 # en su contexto, lo CONTINUÓ (en chino) en vez de responder. Override
 # por entorno para tunear sin tocar código.
 DEFAULT_RAG_MIN_SIMILARITY: float = float(
-    os.getenv("SOVNODE_RAG_MIN_SIMILARITY", "0.30")
+    os.getenv("SOVNODE_RAG_MIN_SIMILARITY", "0.40")
 )
 
 DEFAULT_MAX_CHUNK_CHARS = 1500
@@ -109,6 +109,44 @@ def chunk_text_generic(text: str, max_chunk_chars: int = DEFAULT_MAX_CHUNK_CHARS
     return chunks
 
 
+def _split_with_header(text: str, header: str, max_chunk_chars: int) -> List[str]:
+    if len(text) + len(header) + 1 <= max_chunk_chars:
+        return [header + "\n" + text]
+    parts = chunk_text_generic(text, max(200, max_chunk_chars - len(header) - 1))
+    return [header + "\n" + p for p in parts]
+
+
+def _split_oversized_node(code: str, node, max_chunk_chars: int) -> List[str]:
+    """Parte una función/clase que no cabe en un chunk: las clases por MÉTODOS, el resto por párrafos,
+    siempre con un encabezado que dice de dónde viene. Nunca lanza: ante cualquier fallo usa el corte viejo."""
+    try:
+        lines = code.splitlines()
+
+        def span(n):
+            start = min([n.lineno] + [d.lineno for d in n.decorator_list])
+            return start, (getattr(n, "end_lineno", None) or n.lineno)
+
+        if isinstance(node, ast.ClassDef):
+            head = f"# class {node.name}"
+            out: List[str] = []
+            inner: set = set()
+            for m in node.body:
+                if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    a, b = span(m)
+                    inner.update(range(a, b + 1))
+                    out.extend(_split_with_header("\n".join(lines[a - 1:b]), head, max_chunk_chars))
+            a, b = span(node)
+            rest = "\n".join(l for i, l in enumerate(lines[a - 1:b], start=a) if i not in inner and l.strip())
+            if rest.strip():
+                out.extend(_split_with_header(rest, head + " (atributos)", max_chunk_chars))
+            if out:
+                return out
+        a, b = span(node)
+        return _split_with_header("\n".join(lines[a - 1:b]), f"# def {node.name}", max_chunk_chars)
+    except Exception:
+        return chunk_text_generic(ast.get_source_segment(code, node) or "", max_chunk_chars)
+
+
 def chunk_python_source(code: str, max_chunk_chars: int = DEFAULT_MAX_CHUNK_CHARS) -> List[str]:
     """
     Segmenta código Python en chunks delimitados por AST — funciones y
@@ -155,7 +193,9 @@ def chunk_python_source(code: str, max_chunk_chars: int = DEFAULT_MAX_CHUNK_CHAR
         if not segment:
             continue
         if len(segment) > max_chunk_chars:
-            chunks.extend(chunk_text_generic(segment, max_chunk_chars))
+            # MEDIDO (bench_chunk_v3, 20 preguntas): una clase gigante (p. ej. Orchestrator)
+            # se corta POR MÉTODOS, cada uno con encabezado "# class X"; hit@10 14->18/20.
+            chunks.extend(_split_oversized_node(code, node, max_chunk_chars))
         else:
             chunks.append(segment)
         end_line = getattr(node, "end_lineno", None) or node.lineno
@@ -574,6 +614,50 @@ def longterm_doc_to_node_id_map(longterm_vector_rag: Optional["LocalVectorRAG"])
     return mapping
 
 
+import re as _re
+
+_ID_PATTERNS = (
+    _re.compile(r"\b_*[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+\b"),
+    _re.compile(r"\b[A-Z][a-z0-9]+(?:[A-Z][a-z0-9]+)+\b|\b[a-z]+(?:[A-Z][a-z0-9]+)+\b"),
+    _re.compile(r"\b[\w\-]+\.(?:py|js|json|md|txt)\b"),
+)
+
+
+def exact_identifier_candidates(query, stores, lock, limit=3):
+    """Medido (sovnode_patch/bench_retrieval_v2.py): la búsqueda semántica fallaba con nombres exactos
+    (p. ej. derive_target_entities quedaba en el puesto 15 aunque el nombre venía en la pregunta).
+    Devuelve primero el fragmento que DEFINE cada identificador citado. Nunca lanza."""
+    try:
+        found = set()
+        for pat in _ID_PATTERNS:
+            found.update(pat.findall(query or ""))
+        if not found:
+            return []
+        with lock:
+            docs = []
+            for store in stores:
+                if store is not None:
+                    docs.extend(list(getattr(store, "documents", {}).values()))
+        chosen = []
+        for sym in sorted(found, key=len, reverse=True):
+            best, best_score = None, 0
+            for ch in docs:
+                if sym in ch:
+                    is_def = bool(_re.search(rf"(?:def|class)\s+{_re.escape(sym)}\b", ch)) or bool(
+                        _re.search(rf"\b{_re.escape(sym)}\s*[:=]", ch)
+                    )
+                    score = (3 if is_def else 1) + ch.count(sym)
+                    if score > best_score:
+                        best, best_score = ch, score
+            if best is not None and best not in chosen:
+                chosen.append(best)
+            if len(chosen) >= limit:
+                break
+        return chosen
+    except Exception:
+        return []
+
+
 def fetch_hybrid_context(
     user_input: str,
     *,
@@ -649,11 +733,22 @@ def fetch_hybrid_context(
             vector_results.extend(synthetic_results)
     synthetic_texts = set(synthetic_results)
 
+    exact_results = exact_identifier_candidates(
+        user_input, (vector_rag, workspace_vector_rag), lock, limit=limit
+    )
     deduped = list(dict.fromkeys(lexical_results + vector_results))
 
-    combined = rerank_context_candidates(
-        user_input, deduped, synthetic_texts=synthetic_texts
-    )
+    # Medido (sovnode_patch/measure_cap.py / measure_reranker.py): sobre candidatos
+    # puramente vectoriales el orden de FAISS acierta más que el solapamiento léxico
+    # (hit@3 6 vs 4). El rerank solo se aplica si hay mezcla con FTS5 o sintéticos.
+    if lexical_results or synthetic_texts:
+        combined = rerank_context_candidates(
+            user_input, deduped, synthetic_texts=synthetic_texts
+        )
+    else:
+        combined = deduped
+    if exact_results:
+        combined = exact_results + [c for c in combined if c not in exact_results]
 
     if synthetic_texts and memory_graph:
         with contextlib.suppress(Exception):

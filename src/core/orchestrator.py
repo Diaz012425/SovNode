@@ -57,7 +57,10 @@ from robust_json_parser import RobustJSONParser
 from skeletons import match_skeleton
 import ocr_reader
 from memory_graph import MemoryGraph
+from conversation_memory import ConversationMemory, SYSTEM_PROMPT as _CONV_MEM_SYSTEM
 import rag_faiss
+import gemini_thinking
+import cloud_call_recorder
 from rag_faiss import LocalVectorRAG, chunk_document
 from dynamic_tool_engine import DynamicToolEngine
 from knowledge_synthesizer import KnowledgeSynthesizer
@@ -463,6 +466,21 @@ _ES_STOPWORDS: frozenset = frozenset({
     "de", "porque", "esto", "esta", "ese", "esa", "aquí", "aqui",
     "más", "mas", "también", "tambien", "muy", "mejor",
 })
+_EN_HINT_WORDS: frozenset = frozenset({
+    "hello", "hi", "hey", "thanks", "please", "make", "fix", "improve", "add", "explain", "show", "create", "faster",
+    "slower", "bigger", "smaller", "game", "file", "code", "bug", "run", "write", "change", "remove", "update", "read",
+    "analyze", "check", "review", "what", "why", "how", "where",
+})
+_ES_HINT_WORDS: frozenset = frozenset({
+    "hola", "buenas", "gracias", "porfa", "porfavor", "analiza", "analizar", "revisa", "revisar",
+    "explica", "explicame", "dame", "dime", "haz", "hazlo", "hazme", "arregla", "arreglar", "mejora",
+    "mejorar", "corrige", "corregir", "lee", "leer", "crea", "crear", "agrega", "agregar", "agregale",
+    "quita", "quitar", "cambia", "cambiar", "muestra", "mostrar", "busca", "buscar", "abre", "abrir",
+    "escribe", "escribir", "genera", "generar", "ejecuta", "ejecutar", "resume", "resumen", "traduce",
+    "optimiza", "optimizar", "ponle", "pon", "mira", "ayuda", "ayudame", "archivo", "codigo", "juego",
+    "pásame", "cuentame", "dale", "borra", "borrar", "añade", "anade", "cual", "cuales", "como",
+    "donde", "cuando", "porque", "pero", "muy", "mas", "menos", "bien", "mal", "ahora", "nuevo",
+})
 _LANG_WORD_RE: Pattern[str] = re.compile(r"[a-záéíóúñ]+")
 
 # BLINDAJE (bug real, pedido explícito del usuario 2026-09-15 --
@@ -484,6 +502,188 @@ _FENCED_CODE_BLOCK_RE: Pattern[str] = re.compile(r"```.*?```", re.DOTALL)
 _ATTACHED_FILE_TAG_RE: Pattern[str] = re.compile(
     r"^\[ARCHIVO ADJUNTO:.*?\]\s*$", re.MULTILINE
 )
+
+
+_TRACEBACK_RE = re.compile(
+    r"Traceback \(most recent call last\):[ \t]*\r?\n(?:[ \t]+[^\n]*\r?\n)*[A-Za-z_][\w.]*(?:Error|Exception|Warning|Interrupt|Exit)[^\n]*")
+
+
+def _strip_tracebacks_for_lang(text: str) -> str:
+    """Quita los Traceback pegados (Python los escribe siempre en ingles): no dicen en que idioma habla la persona."""
+    try:
+        return _TRACEBACK_RE.sub(" ", text or "")
+    except Exception:
+        return text or ""
+
+
+def _cita_pedido(request: str) -> str:
+    """El pedido citado en un resumen: sin el Traceback pegado, sin saltos de linea, recortado."""
+    return re.sub(r"\s+", " ", _strip_tracebacks_for_lang(request or "")).strip()[:140] or "tu pedido"
+
+
+_LOCAL_EDIT_MARKERS = ("[CONTENIDO ACTUAL DE", "[CURRENT CONTENT OF", "[AVISO — PEDIDO DE ESCRIBIR UN ARCHIVO]", "[FILE WRITE REQUEST",
+                       "[Herramienta ejecutada: edit_file", "[Herramienta ejecutada: write_file", "[ACCIÓN REQUERIDA]", "[ACTION REQUIRED]")
+_BUDGET_BLOCK_RE = re.compile(r"\n{1,2}\[PRESUPUESTO DE SALIDA\](?:[^\n]|\n(?!\n))*")
+_PEDIDO_JUEGO_RE = re.compile(
+    r"pygame|\bjuegos?\b|videojuego|video ?game|\bsprites?\b|mario|snake|serpiente|\bpong\b|tycoon|enemig|plataformas?\b"
+    r"|gr[aá]ficos|\bpantalla\b|\bventana\b|\b3d\b|\bflappy|tetris|minecraft|roblox|\bpou\b|\bfps\b",
+    re.IGNORECASE,
+)
+_CREAR_RE = re.compile(r"\b(crea|crear|cr[eé]ame|hazme|haz|hacer|genera|generar|construye|construir|escribe|escribir|dise[nñ]a|dise[nñ]ar|"
+                       r"make|create|build|generate|design|write)\b", re.IGNORECASE)
+_PEDIDO_WEB_RE = re.compile(r"\bhtml\b|p[aá]gina web|p[aá]gina de|landing|sitio web|website|web ?page|portafolio|portfolio|formulario|"
+                            r"\bcss\b|frontend|front-end", re.IGNORECASE)
+_ESTILO_PROPIO_RE = re.compile(r"estilo|style|colou?res?\b|contorno|outline|minimalist|pixel ?art|sin (?:adornos|efectos)|"
+                               r"retro|neon|ne[oó]n|oscuro|dark mode|tema ", re.IGNORECASE)
+_ESTILO_JUEGO_ES = ("\n\n[ESTILO VISUAL] Que se vea cuidado con pocos recursos: maximo 5 colores planos y vivos con buen contraste, "
+                    "contorno oscuro grueso en jugador/enemigos/plataformas, formas redondeadas y consistentes, lo importante "
+                    "(jugador, peligro) mas grande o contrastado que el fondo, texto de puntos o vidas en pantalla, un efecto sencillo "
+                    "al saltar/golpear (partículas o temblor corto) y reinicio con la tecla R. Hazlo en pocas lineas: lo funcional va primero.")
+_ESTILO_JUEGO_EN = ("\n\n[VISUAL STYLE] Make it look polished with few resources: at most 5 flat, vivid colors with good contrast, thick dark "
+                    "outlines on player/enemies/platforms, rounded consistent shapes, the important things (player, danger) bigger or more "
+                    "contrasted than the background, on-screen score or lives text, one simple effect on jump/hit (particles or short shake) "
+                    "and restart with the R key. Keep it short: working code comes first.")
+_ESTILO_WEB_ES = ("\n\n[ESTILO VISUAL] Diseno limpio y consistente: una paleta de 3-5 colores con buen contraste de texto, maximo 2 "
+                  "tipografias, espaciado uniforme entre secciones, una accion principal (boton) evidente y mas destacada que el resto, "
+                  "efecto hover/transicion suave en botones y enlaces, y que se vea bien en pantalla de celular (layout fluido, sin texto cortado). "
+                  "CSS dentro del mismo archivo salvo que se pida otra cosa.")
+_ESTILO_WEB_EN = ("\n\n[VISUAL STYLE] Clean, consistent design: a 3-5 color palette with good text contrast, at most 2 typefaces, uniform "
+                  "section spacing, one clearly emphasized main action (button), smooth hover/transition on buttons and links, and a layout "
+                  "that works on a phone screen (fluid, no cut-off text). Keep CSS in the same file unless asked otherwise.")
+
+
+_ESTILO_AYUDAS_ES = ("\n\n[ESTILO VISUAL] En esta carpeta YA existe el modulo `juego_ayudas.py` (NO lo crees ni lo copies): "
+                     "`from juego_ayudas import rect_contorno, circulo_contorno, texto, Particulas, Temblor`. Usalo asi: "
+                     "rect_contorno(pantalla, color, rect) y circulo_contorno(pantalla, color, (x, y), radio) dibujan con contorno oscuro grueso y bordes redondeados; "
+                     "texto(pantalla, \"Puntos: 3\", (10, 10)) escribe con sombra y nunca se sale de la pantalla; "
+                     "p = Particulas(); p.emitir(x, y); p.actualizar(); p.dibujar(pantalla) para chispas al saltar/golpear; "
+                     "t = Temblor(); t.sacudir() al golpe y dx, dy = t.offset() sumado a las posiciones al dibujar. "
+                     "Ademas: maximo 5 colores planos y vivos, lo importante (jugador, peligro) mas grande o contrastado que el fondo, "
+                     "texto de puntos o vidas, y reinicio con la tecla R. Escribe solo la logica del juego y usa esas funciones para dibujar.")
+_ESTILO_AYUDAS_EN = ("\n\n[VISUAL STYLE] The module `juego_ayudas.py` ALREADY exists in this folder (do NOT create or copy it): "
+                     "`from juego_ayudas import rect_contorno, circulo_contorno, texto, Particulas, Temblor`. Use it like this: "
+                     "rect_contorno(screen, color, rect) and circulo_contorno(screen, color, (x, y), radius) draw with a thick dark outline and rounded corners; "
+                     "texto(screen, \"Score: 3\", (10, 10)) draws shadowed text that never leaves the screen; "
+                     "p = Particulas(); p.emitir(x, y); p.actualizar(); p.dibujar(screen) for sparks on jump/hit; "
+                     "t = Temblor(); t.sacudir() on a hit and dx, dy = t.offset() added to draw positions. "
+                     "Also: at most 5 flat vivid colors, important things (player, danger) bigger or more contrasted than the background, "
+                     "score or lives text, and restart with the R key. Write only the game logic and use these functions to draw.")
+
+
+# ---- Guia de calidad de codigo GENERAL (pedido 2026-11-29: "que sirva para todo tipo de codigo") ----
+# Va en el system (se cachea): ~170 tokens de entrada, no agrega salida por si sola. Apagar: SOVNODE_CODE_GUIDE=0.
+_PIDE_RE = re.compile(r"\b(dame|d[aá]me|quiero|necesito|puedes|podr[ií]as|give me|i want|i need|can you|could you)\b", re.IGNORECASE)
+_CODIGO_RE = re.compile(r"\b(c[oó]digo|code|script|programa|program|funci[oó]n|function|clase|class|juego|game|app|aplicaci[oó]n|"
+                        r"bot|calculadora|calculator|api|html|p[aá]gina|web|python|ph?yton|javascript|js|typescript|java|c\+\+|c#|sql|bash|"
+                        r"lua|rust|go|kotlin|swift|algoritmo|algorithm)\b", re.IGNORECASE)
+_EDICION_RE = re.compile(r"\b(arregla|corrige|cambia|modifica|agrega|a[nñ]ade|quita|elimina|mejora|optimiza|refactoriza|explica|"
+                         r"fix|change|modify|add|remove|delete|improve|optimi[sz]e|refactor|explain|debug)\b", re.IGNORECASE)
+_GUIA_CODIGO_ES = ("\n\n[CALIDAD DE CODIGO] Entrega codigo COMPLETO que funcione a la primera: un solo archivo salvo que se pida otra cosa, "
+                   "sin TODO ni huecos tipo 'aqui va...', con los imports reales (di en una linea como instalar lo que no viene incluido). "
+                   "Nombres claros, funciones cortas con una sola tarea, constantes de ajuste arriba. Maneja los errores esperables "
+                   "(entrada invalida, archivo que no existe, red caida) con un mensaje claro; nunca un except vacio. "
+                   "Si es interactivo (juego, app, menu, pagina): instrucciones o controles visibles, estados claros "
+                   "(inicio, en curso, fin) y forma de reiniciar o salir. Si es una funcion o libreria: docstring corto y un ejemplo "
+                   "de uso que se pueda ejecutar. Un pedido 'basico' o 'simple' es una version pequena pero TERMINADA y pulida, no un esqueleto. "
+                   "Sin relleno: nada de codigo muerto ni comentarios obvios. Prioridad: que funcione > que se entienda > que se vea bien. "
+                   "Fuera del codigo, maximo 2-3 frases.")
+_GUIA_CODIGO_EN = ("\n\n[CODE QUALITY] Deliver COMPLETE code that works on the first run: a single file unless asked otherwise, "
+                   "no TODOs or 'your code here' gaps, real imports (say in one line how to install anything not built in). "
+                   "Clear names, short single-purpose functions, tuning constants at the top. Handle expected errors "
+                   "(bad input, missing file, network down) with a clear message; never a bare except. "
+                   "If it is interactive (game, app, menu, page): visible instructions or controls, clear states "
+                   "(start, running, end) and a way to restart or quit. If it is a function or library: a short docstring and a runnable "
+                   "usage example. A 'basic' or 'simple' request means a small but FINISHED, polished version, not a skeleton. "
+                   "No filler: no dead code, no obvious comments. Priority: it works > it is clear > it looks good. "
+                   "Outside the code, at most 2-3 sentences.")
+
+
+def _guia_codigo(user_input, lang="Español"):
+    """Guia general de calidad para pedidos de codigo NUEVO (no ediciones ni explicaciones); "" si no aplica."""
+    if os.environ.get("SOVNODE_CODE_GUIDE", "1") == "0":
+        return ""
+    t = str(user_input or "")
+    if len(t) > 1500 or not _CODIGO_RE.search(t) or not (_CREAR_RE.search(t) or _PIDE_RE.search(t)) or _EDICION_RE.search(t):
+        return ""
+    _base = _GUIA_CODIGO_EN if lang == "English" else _GUIA_CODIGO_ES
+    try:   # guia de scripts de consola (medida 30-nov): argparse/--help, ruta validada, --simular, resumen
+        import project_lane as _PLs
+        _base += _PLs.guia_script(t, lang == "English")
+    except Exception:
+        pass
+    return _base
+
+
+_JUEGO_HTML_ES = ("\n\n[FORMATO] Entrega el juego como UN solo archivo .html (CSS y JavaScript dentro, con <canvas>, sin librerias externas) que se abra en el navegador, "
+                  "en un solo bloque ```html, y una linea al final con los controles. NO busques en internet: escribelo directamente.")
+_JUEGO_HTML_EN = ("\n\n[FORMAT] Deliver the game as ONE .html file (CSS and JavaScript inside, using <canvas>, no external libraries) that opens in the browser, "
+                  "in a single ```html block, and one closing line with the controls. Do NOT search the web: write it directly.")
+_SIN_BUSQUEDA_ES = "\n\n[SIN BUSQUEDA] No busques en internet para esto: escribe la pagina directamente, en un solo bloque ```html."
+_SIN_BUSQUEDA_EN = "\n\n[NO SEARCH] Do not search the web for this: write the page directly, in a single ```html block."
+
+
+def _guias_chat_extra(user_input, lang="Español"):
+    """Guias medidas (bench_web/bench_codigo/bench_tipos) para el camino de CHAT: diseno de paginas de negocio, juego simple en HTML,
+    presupuesto de lineas. "" si no aplica o si es edicion/explicacion."""
+    t = str(user_input or "")
+    if len(t) > 1500 or not (_CREAR_RE.search(t) or _PIDE_RE.search(t)) or _EDICION_RE.search(t):
+        return ""
+    import project_lane as _PLx
+    en = (lang == "English")
+    out = ""
+    if _PLx.es_juego_simple_html(t):
+        out += _JUEGO_HTML_EN if en else _JUEGO_HTML_ES
+    d = _PLx.diseno_web(t, en, kit=False)
+    if d:
+        out += d + (_SIN_BUSQUEDA_EN if en else _SIN_BUSQUEDA_ES)
+    out += _PLx.presupuesto_lineas(t, en)
+    return out
+
+
+def _estilo_guia(user_input, lang="Español", ayudas_ok=True):
+    """Guia de estilo corta segun el TIPO de pedido de creacion (juego / web); "" si no aplica. Apagar: SOVNODE_STYLE_GUIDE=0.
+    ayudas_ok=False (workspace apagado: el codigo va al chat) -> nunca la guia que importa juego_ayudas.py, que no existiria."""
+    if os.environ.get("SOVNODE_STYLE_GUIDE", "1") == "0":
+        return ""
+    t = str(user_input or "")
+    if len(t) > 600 or not (_CREAR_RE.search(t) or (_PIDE_RE.search(t) and _CODIGO_RE.search(t))) or _ESTILO_PROPIO_RE.search(t):
+        return ""
+    # Los ayudantes y la guia de juegos son de pygame (2D): en un pedido 3D / otro motor empujarian al modelo a 2D falso
+    # (visto en la app real: "poker 3D" salio como pygame con sombras mientras Claude eligio Panda3D).
+    if re.search(r"\b3d\b|3-d|tridimension|panda3d|ursina|three\.?js|godot|unity|unreal|opengl|blender|\bvr\b", t, re.IGNORECASE):
+        return ""
+    en = (lang == "English")
+    if _PEDIDO_WEB_RE.search(t):
+        return _ESTILO_WEB_EN if en else _ESTILO_WEB_ES
+    if _PEDIDO_JUEGO_RE.search(t):
+        if ayudas_ok and os.environ.get("SOVNODE_STYLE_HELPERS", "1") == "1":
+            return _ESTILO_AYUDAS_EN if en else _ESTILO_AYUDAS_ES
+        return _ESTILO_JUEGO_EN if en else _ESTILO_JUEGO_ES
+    return ""
+
+
+_BUDGET_BLOCK_EN_RE = re.compile(r"\n\n\[OUTPUT BUDGET\](?:[^\n]|\n(?!\n))*")
+_ANSWER_NOW_RE = re.compile(r"\[RESPOND[ÉE] AHORA\]:.*?(?=\[IDIOMA\]:)", re.S)
+_ANSWER_NOW_EN_RE = re.compile(r"\[ANSWER NOW\]:.*?(?=\[LANGUAGE\]:)", re.S)
+
+
+def _slim_local_prompt(prompt: str) -> str:
+    """Modo local, turnos de EDICION de archivos (medido el 21 nov con --volcar-prompts): el prompt llevaba un bloque de
+    ~2500 caracteres de 'presupuesto de salida' escrito para modelos de nube y una instruccion de 'contesta directo en
+    prosa' pensada para preguntas, que contradice un pedido de edicion. Se acorta lo primero y se quita lo segundo
+    (se conserva [IDIOMA]). Solo si el prompt es claramente de edicion de archivos."""
+    try:
+        if not any(m in prompt for m in _LOCAL_EDIT_MARKERS):
+            return prompt
+        out = _BUDGET_BLOCK_RE.sub("\n\n[PRESUPUESTO] Haz el cambio mas chico posible: un par old_str/new_str corto "
+                                   "(varios lugares: lista 'edits'). No repitas codigo sin tocar.", prompt)
+        out = _BUDGET_BLOCK_EN_RE.sub("\n\n[BUDGET] Make the smallest possible change: one short old_str/new_str pair "
+                                      "(several places: 'edits' list). Do not repeat unchanged code.", out)
+        out = _ANSWER_NOW_RE.sub("", out)
+        out = _ANSWER_NOW_EN_RE.sub("", out)
+        return out
+    except Exception:
+        return prompt
 
 
 def _strip_code_for_lang_detection(text: str) -> str:
@@ -536,6 +736,12 @@ def _detect_prompt_language(text: str) -> Optional[str]:
     words = set(_LANG_WORD_RE.findall((text or "").lower()))
     en_hits = len(words & _EN_STOPWORDS)
     es_hits = len(words & _ES_STOPWORDS)
+    # Pedidos cortos en espanol ("hola analiza mario py") no traen stopwords y
+    # caian al idioma de la interfaz (ingles). Verbos/saludos tipicos + tildes/n.
+    es_hits += len(words & _ES_HINT_WORDS)
+    en_hits += len(words & _EN_HINT_WORDS)
+    if re.search(r"[ñ¿¡áéíóú]", (text or "").lower()):
+        es_hits += 2
     if en_hits == es_hits:
         return None
     return "English" if en_hits > es_hits else "Spanish"
@@ -571,6 +777,41 @@ _GENERIC_NOUN_EXTRACTION_STOPWORDS: frozenset = frozenset({
     "uno", "otro", "otra", "último", "ultimo", "última", "ultima", "mismo", "misma",
     "hola", "hello", "hi", "hey", "gracias", "thanks", "thank", "you",
 })
+
+
+def _shrink_followup_history(entries, trim_chars=1500, budget_chars=24000):
+    """EXPERIMENTO (copia, 2026-11-27). Recorta resultados VIEJOS de herramientas en las llamadas de seguimiento.
+    Nunca toca la ultima entrada, ni read_file/edit_file/write_file (el modelo necesita el texto exacto para editar).
+    Paso 1: resultados viejos largos -> cabeza y cola. Paso 2: si aun supera el presupuesto, los mas viejos -> una linea.
+    Devuelve (entradas, caracteres_antes, caracteres_despues)."""
+    if not entries:
+        return entries, 0, 0
+    _protegidas = ("[Herramienta ejecutada: read_file(", "[Herramienta ejecutada: edit_file(",
+                   "[Herramienta ejecutada: write_file(")
+    before = sum(len(e) for e in entries)
+    out = list(entries)
+    last = len(out) - 1
+    if trim_chars > 0:
+        for i in range(last):
+            e = out[i]
+            if len(e) > trim_chars * 2 and not e.startswith(_protegidas):
+                h = e.split("\n", 1)[0]
+                body = e[len(h) + 1:]
+                half = max(trim_chars // 2, 100)
+                out[i] = (h + "\n" + body[:half]
+                          + f"\n[... recortado: resultado anterior de {len(body)} caracteres ...]\n" + body[-half:])
+    if budget_chars > 0:
+        total = sum(len(e) for e in out)
+        for i in range(last):
+            if total <= budget_chars:
+                break
+            e = out[i]
+            if len(e) > 400 and not e.startswith(_protegidas):
+                h = e.split("\n", 1)[0]
+                new = h + f"\n[resultado anterior omitido por presupuesto de contexto: {len(e)} caracteres]"
+                total -= len(e) - len(new)
+                out[i] = new
+    return out, before, sum(len(e) for e in out)
 
 
 def _extract_subject_noun(recent_history: List[str]) -> str:
@@ -654,6 +895,9 @@ class LexicalSafetyNet:
     def sanitize(self, text: str) -> str:
         if not text:
             return text or ""
+        if getattr(self, "_passthrough", False):
+            # El carril unico necesita la sangria EXACTA del codigo (esta limpieza colapsa 2+ espacios fuera de ```).
+            return text
 
         cleaned = self._REFUSAL_RE.sub("", text)
         cleaned = "".join(
@@ -1300,12 +1544,21 @@ class CognitiveGovernor(threading.Thread):
         self._processed_error_hashes = set()
 
     def run(self):
-        print("🚀 [CognitiveGovernor] ¡Bucle de razonamiento autónomo en línea!")
+        try:
+            print("🚀 [CognitiveGovernor] ¡Bucle de razonamiento autónomo en línea!")
+        except UnicodeEncodeError:   # consola/tuberia en cp1252: no debe matar este hilo
+            print("[CognitiveGovernor] Bucle de razonamiento autonomo en linea.")
         logger.info("🚀 [CognitiveGovernor] Iniciando bucle de razonamiento autónomo.")
         pause_event = getattr(self.orchestrator, "_pause_governor_event", None)
 
         while self._running:
             if pause_event is not None:
+                # Event.wait() sobre un evento YA activado vuelve al instante:
+                # durante un turno el bucle giraba al 100% reteniendo el GIL
+                # (2 nucleos, UI congelada). Si esta activado, dormimos de verdad.
+                if pause_event.is_set():
+                    time.sleep(0.5)
+                    continue
                 pause_event.wait(timeout=self.interval)
             else:
                 time.sleep(self.interval)
@@ -1403,7 +1656,7 @@ _FINAL_ANSWER_STYLE_ES: str = (
     "pedido del usuario: \"que se estructure como Gemini\"): si tiene 2 o "
     "más facetas claramente distintas (causas separadas, opciones a "
     "comparar, pasos de un proceso, categorías), separá cada una con un "
-    "subtítulo corto en **negrita** y usá viñetas para enumerar puntos "
+    "subtítulo corto en **negrita** y usa viñetas para enumerar puntos "
     "comparables dentro de esa sección. Si el tema es una sola idea "
     "desarrollada en profundidad, sin partes distintas, dejalo en "
     "párrafos corridos — poner subtítulos o viñetas en un tema sin "
@@ -1415,7 +1668,7 @@ _FINAL_ANSWER_STYLE_ES: str = (
     "- La longitud debe venir de CONTENIDO REAL (mecanismo, evidencia, "
     "ejemplos, matices), nunca de relleno ni de repetir lo ya dicho con "
     "otras palabras.\n"
-    "- MATEMÁTICA: escribí toda fórmula o ecuación como LaTeX inline entre "
+    "- MATEMÁTICA: escribe toda fórmula o ecuación como LaTeX inline entre "
     "signos de dólar (p. ej. $a^2 + b^2 = c^2$, $e^{i\\pi} + 1 = 0$) para "
     "que se renderice como imagen; nunca la dejes como texto plano con "
     "símbolos unicode sueltos.\n\n"
@@ -1533,6 +1786,41 @@ _VISION_DEFAULT_PROMPT_ES: str = "Describí en detalle todo lo que ves en esta i
 _VISION_DEFAULT_PROMPT_EN: str = "Describe in detail everything you see in this image."
 
 
+_VOSEO_A_TUTEO = {
+    "sos": "eres", "vos": "tú", "debés": "debes", "tenés": "tienes", "podés": "puedes", "necesitás": "necesitas",
+    "dudás": "dudas", "escribís": "escribes", "redactás": "redactas", "emitís": "emites",
+    "respondé": "responde", "llamá": "llama", "terminá": "termina", "mejorá": "mejora", "preferí": "prefiere",
+    "pasá": "pasa", "generá": "genera", "abrí": "abre", "decí": "di", "arrancá": "arranca", "afirmá": "afirma",
+    "apuntá": "apunta", "poné": "pon", "emití": "emite", "arreglá": "arregla", "formulá": "formula",
+    "resolvé": "resuelve", "caé": "cae", "contestá": "contesta", "recurrí": "recurre", "creá": "crea",
+    "guardá": "guarda", "dejá": "deja", "elegí": "elige", "corregí": "corrige", "volvé": "vuelve",
+    "recortá": "recorta", "aplicá": "aplica", "armá": "arma", "leé": "lee", "escribí": "escribe",
+    "devolvé": "devuelve", "ofrecé": "ofrece", "releé": "relee", "explicá": "explica", "citá": "cita",
+    "continuá": "continúa", "parás": "paras",
+}
+_VOSEO_RE = re.compile(r"\b(" + "|".join(sorted(_VOSEO_A_TUTEO, key=len, reverse=True)) + r")(?![\wáéíóúñ])", re.IGNORECASE)
+
+
+def _tutear(text: str) -> str:
+    """Convierte las formas de voseo de NUESTRAS instrucciones (system / closing_instruction) a tuteo, para que el modelo
+    no las imite en su respuesta. No se aplica a texto del usuario ni a contenido de archivos. SOVNODE_TUTEO=0 lo apaga."""
+    if not text or os.environ.get("SOVNODE_TUTEO", "1") == "0":
+        return text
+
+    def _r(m):
+        w = m.group(1)
+        out = _VOSEO_A_TUTEO[w.lower()]
+        if w.isupper() and len(w) > 1:
+            return out.upper()
+        if w[0].isupper():
+            return out[0].upper() + out[1:]
+        return out
+    try:
+        return _VOSEO_RE.sub(_r, text)
+    except Exception:
+        return text
+
+
 def _parse_optional_timeout_env(var_name: str, default: float) -> Optional[float]:
     """
     Lee un timeout desde una variable de entorno con el MISMO contrato
@@ -1570,6 +1858,18 @@ class Orchestrator:
     MAX_SELF_CRITIQUE_ITERATIONS: int = 3
     MAX_SYNTAX_REPAIR_ATTEMPTS: int = 3
     MAX_AUTONOMOUS_TOOL_PASSES: int = 3
+    # MEDIDO (2026-11-16, turno "mejora el gameplay en animaciones", $0.0756 sin editar nada):
+    # con la lectura "mapa primero" el modelo gasta 3 pasadas LEYENDO (mapa + 2 rangos) y la 4a
+    # queda forzada a "solo explicar", asi que nunca llegaba a editar. Las pasadas de solo
+    # lectura (read_file/list_dir) ya no consumen el cupo de pasadas "de accion", hasta un
+    # maximo de MAX_FREE_READ_PASSES; MAX_TOTAL_TOOL_PASSES es el tope duro de todo el turno.
+    # INTERRUPTOR DE COSTO POR TURNO (2026-11-16): sea cual sea la causa de un gasto inesperado
+    # (pasadas de mas, reintentos, prompts enormes), cuando el costo real acumulado de ESTE turno
+    # llega al aviso se muestra una [ALARMA], y al tope duro el turno pasa a su pasada final.
+    TURN_COST_WARN_USD: float = float(os.environ.get("SOVNODE_TURN_COST_WARN_USD", "0.15") or 0.15)
+    TURN_COST_CAP_USD: float = float(os.environ.get("SOVNODE_TURN_COST_CAP_USD", "0.30") or 0.30)
+    MAX_FREE_READ_PASSES: int = int(os.environ.get("SOVNODE_FREE_READ_PASSES", "4") or 4)
+    MAX_TOTAL_TOOL_PASSES: int = int(os.environ.get("SOVNODE_MAX_TOTAL_TOOL_PASSES", "8") or 8)
     # BLINDAJE (2026-09-18, patch_orchestrator70 -- pedido explícito del
     # usuario: "no tiene sentido que gaste tokens de salida en acciones
     # donde no toca el código"). `_effective_codegen_num_predict()` nunca
@@ -1601,7 +1901,8 @@ class Orchestrator:
     # si hace falta más para terminar algo real. NO calibrado todavía
     # contra generaciones reales, mismo criterio que el resto de las
     # constantes de esta sección.
-    FOLLOWUP_DECISION_NUM_PREDICT: int = 250
+    EDIT_PASS_MIN_CEILING_TOKENS: int = 6144
+    FOLLOWUP_DECISION_NUM_PREDICT: int = 450
     # BLINDAJE (2026-09-19, patch_orchestrator103 -- pedido explícito del
     # usuario tras medir en vivo que incluso el reintento de
     # `patch_orchestrator102` (el doble de `FOLLOWUP_DECISION_NUM_
@@ -1625,9 +1926,11 @@ class Orchestrator:
     # como base) sigue existiendo como red de seguridad para el caso
     # (más raro ahora) en que ni siquiera este techo más grande alcance.
     FOLLOWUP_EXPLANATION_NUM_PREDICT: int = 500
-    MAX_CONTEXT_CHARS_FOR_PROMPT: int = 1200
+    # 2400 (antes 1200): con chunks de ~1160 chars, 1200 dejaba caber UN solo chunk aunque
+    # limit=3. Medido (sovnode_patch/measure_cap.py): 4/15 -> 7/15 aciertos por ~+256 tokens.
+    MAX_CONTEXT_CHARS_FOR_PROMPT: int = 2400
     MAX_TOOL_RESULT_CHARS_IN_PROMPT: int = 4000
-    MAX_READ_FILE_RESULT_CHARS_IN_PROMPT: int = 12000
+    MAX_READ_FILE_RESULT_CHARS_IN_PROMPT: int = 13000
     OLLAMA_ENDPOINT: str = "http://localhost:11434/api/generate"
     OLLAMA_TIMEOUT_SECONDS: Optional[float] = _parse_optional_timeout_env(
         "SOVNODE_OLLAMA_TIMEOUT", 120.0
@@ -1760,10 +2063,17 @@ class Orchestrator:
     CLOUD_DEFAULT_MODEL: str = "claude-sonnet-5"
     CLOUD_PRICING_USD_PER_MTOK: Dict[str, Tuple[float, float]] = {
         "claude-sonnet-5": (2.0, 10.0),
+        "claude-sonnet-5-5": (2.0, 10.0),   # salida $10: SUPUESTO (la tabla oficial consultada solo confirmo entrada $2)
         "claude-sonnet-4-6": (3.0, 15.0),
         "claude-sonnet-4-5": (3.0, 15.0),
         "claude-haiku-4-5": (1.0, 5.0),
+        # Haiku 5.5 (oct 2026): $0.10 / $0.50 hasta 100k tokens de entrada. Fuente: paginas de
+        # terceros (vktr.com, developersdigest.tech), NO la tabla oficial de Anthropic: verificar.
+        "claude-haiku-5-5": (0.10, 0.50),
         "claude-opus-4-5": (5.0, 25.0),
+        # Opus 5.5: $4 entrada / $20 salida por millon (21 nov 2026, leido de la tabla oficial platform.claude.com/docs/en/about-claude/pricing
+        # por un sub-agente; no abri la pagina yo mismo). Antes NO estaba en la tabla: el costo mostrado para Opus 5.5 era una estimacion sin precio propio.
+        "claude-opus-5-5": (4.0, 20.0),
     }
     CLOUD_OUTPUT_BUDGET_SAFETY_FRACTION: float = 0.9
 
@@ -1846,6 +2156,11 @@ class Orchestrator:
     GEMINI_DEFAULT_MODEL: str = "gemini-3.6-flash"
     GEMINI_PRICING_USD_PER_MTOK: Dict[str, Tuple[float, float]] = {
         "gemini-3.6-flash": (0.75, 3.75),
+        # Precio pagado verificado por el usuario en la página oficial (captura, 2026-11-14): entrada 1.50 / salida 7.50 por
+        # MTok; la salida INCLUYE los tokens de pensamiento. Nivel gratuito: sin costo (y Google puede usar esos datos).
+        "gemini-4-hydrogen": (1.50, 7.50),
+        # 3.8 Flash: $0.75/$3.75 (pagina de terceros morphllm.com, NO oficial: verificar; sube al doble el 1-ene-2027)
+        "gemini-3.8-flash": (0.75, 3.75),
         "gemini-2.5-flash": (0.10, 0.40),
         "gemini-2.5-pro": (1.25, 10.0),
     }
@@ -1854,7 +2169,13 @@ class Orchestrator:
         {
             "name": "edit_file",
             "description": (
-                "Reemplaza texto exacto en un archivo YA EXISTENTE. PREFERIR esto "
+                ("ANTES de llamar esta herramienta escribe un PLAN de 1 a 3 lineas "
+                   "con TODAS las piezas que necesita el cambio (datos/variables, "
+                   "creacion, actualizacion, DIBUJO en pantalla, reinicio). Luego haz "
+                   "TODAS esas ediciones en UNA sola llamada (una sola respuesta, "
+                   "varios bloques `edits` si hace falta): no dejes ninguna pieza "
+                   "para despues. " if os.environ.get("SOVNODE_PLAN_FIRST", "1") != "0" else "")
+                + "Reemplaza texto exacto en un archivo YA EXISTENTE. PREFERIR esto "
                 "sobre write_file para modificar un archivo que ya existe. Dos "
                 "formas de uso: (1) un cambio unico via old_str/new_str (old_str "
                 "debe ser lo bastante especifico para matchear en un SOLO lugar); "
@@ -1863,7 +2184,14 @@ class Orchestrator:
                 "gastar un pase de herramienta por cada cambio ni reescribir el "
                 "archivo entero. Usar write_file completo solo si el cambio es "
                 "demasiado grande o disperso incluso para varias entradas de "
-                "`edits`."
+                "`edits`. REGLAS PARA GASTAR POCO: (a) old_str debe ser CORTO: una "
+                "o pocas lineas unicas que sirvan de ancla, NUNCA un bloque grande "
+                "ni texto que no vas a cambiar. (b) Para AGREGAR contenido nuevo "
+                "(mas enemigos, niveles, funciones, elementos): pon como old_str "
+                "solo la linea ancla donde va a insertarse y, en new_str, esa MISMA "
+                "linea mas lo nuevo -- no reescribas lo que ya esta. (c) Varios "
+                "cambios pequenos y separados en `edits` es mejor que un solo "
+                "reemplazo gigante. (d) No cambies partes que el usuario no pidio."
             ),
             "input_schema": {
                 "type": "object",
@@ -1908,11 +2236,18 @@ class Orchestrator:
         },
         {
             "name": "read_file",
-            "description": "Lee el contenido completo de un archivo existente en el workspace activo.",
+            "description": (
+                "Lee un archivo existente del workspace activo. Si es un .py grande, la primera "
+                "lectura devuelve un MAPA (rango de lineas, nombre y descripcion de cada funcion o "
+                "seccion) en vez del codigo entero; luego llama con start_line y end_line (1-based) "
+                "para leer SOLO el bloque que necesitas. Lee el bloque exacto antes de editarlo."
+            ),
             "input_schema": {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "Ruta del archivo a leer."},
+                    "start_line": {"type": "integer", "description": "Opcional: primera linea a leer (1 = inicio)."},
+                    "end_line": {"type": "integer", "description": "Opcional: ultima linea a leer (inclusive)."},
                 },
                 "required": ["path"],
             },
@@ -1981,7 +2316,7 @@ class Orchestrator:
                 "archivos/codigo del workspace del usuario (para eso estan "
                 "read_file/list_dir). Formula una consulta especifica y "
                 "autocontenida (no un pronombre como 'eso' o 'la ultima' -- "
-                "resolve vos mismo a que se refiere usando el historial de "
+                "resolve tú mismo a que se refiere usando el historial de "
                 "la conversacion antes de llamar a esta herramienta)."
             ),
             "input_schema": {
@@ -2055,7 +2390,9 @@ class Orchestrator:
         AttributeError o cambiar de comportamiento por accidente -- solo
         una instancia real, construida con `__init__`, arranca en False.
         """
-        return bool(getattr(self, "workspace_tools_enabled", True))
+        # 3-dic: sin NINGUNA carpeta asignada no se escriben archivos: el codigo sale en el chat. La UI fija `workspace_has_folder`
+        # (default True: instancias de test sin UI se comportan como siempre).
+        return bool(getattr(self, "workspace_tools_enabled", True)) and bool(getattr(self, "workspace_has_folder", True))
 
     def _run_cmd_is_enabled(self) -> bool:
         """
@@ -2066,7 +2403,9 @@ class Orchestrator:
         accidente), pero para el interruptor INDEPENDIENTE de `run_cmd`
         (ver el comentario junto a `self.run_cmd_enabled` en __init__).
         """
-        return bool(getattr(self, "run_cmd_enabled", True))
+        # Pedido 2026-11-29: con el workspace APAGADO, run_cmd tampoco (antes el modelo escribia el
+        # archivo con `cat > x.py << EOF` por run_cmd aunque el workspace estuviera apagado).
+        return bool(getattr(self, "run_cmd_enabled", True)) and self._workspace_tools_are_enabled()
 
     def _tool_currently_enabled(self, tool_name: Optional[str]) -> bool:
         """
@@ -2178,7 +2517,11 @@ class Orchestrator:
         reordenadas -- así que es cero riesgo funcional, solo de
         costo/latencia.
         """
+        if getattr(self, "_no_tools_once", False):      # carril de tiro unico: llamada SIN herramientas (tambien en Claude)
+            return []
         _exclude = set(exclude_tools or ())
+        if getattr(self, "_turn_no_write_tools", False):
+            _exclude |= {"write_file", "edit_file"}   # pegado de terminal por error de entorno: no se edita codigo
         return [
             tool for tool in self.CLOUD_TOOLS_SCHEMA
             if self._tool_currently_enabled(tool.get("name"))
@@ -2188,6 +2531,8 @@ class Orchestrator:
     def _cloud_tools_schema_for_gemini(
         self, exclude_tools: Optional[Set[str]] = None,
     ) -> List[Dict[str, Any]]:
+        if getattr(self, "_no_tools_once", False):      # carril de tiro unico: llamada SIN herramientas
+            return []
         """
         patch_orchestrator96 (2026-09-19) -- ver el BLINDAJE junto a
         `GEMINI_API_BASE`. Igual que `_cloud_tools_schema_for_prompt`
@@ -2209,10 +2554,29 @@ class Orchestrator:
         API una lista de `functionDeclarations` vacía.
         """
         _base = self._cloud_tools_schema_for_prompt(exclude_tools=exclude_tools)
+        _lean_desc = {}
+        if os.environ.get("SOVNODE_LEAN_BASE", "1") == "1":
+            _lean_desc = {
+                "edit_file": (
+                    "Reemplaza texto exacto en un archivo YA EXISTENTE (preferir sobre write_file). Antes de llamarla escribe un "
+                    "PLAN de 1 a 3 lineas con TODAS las piezas del cambio (datos, creacion, actualizacion, dibujo en pantalla, "
+                    "reinicio) y haz TODAS las ediciones en UNA sola llamada. Un cambio: old_str/new_str. Varios cambios "
+                    "separados: `edits`, lista de {old_str, new_str} aplicados en orden. REGLAS: old_str CORTO (una o pocas "
+                    "lineas unicas que sirvan de ancla, en un SOLO lugar); para AGREGAR contenido, old_str es solo la linea "
+                    "ancla y new_str esa misma linea mas lo nuevo; no cambies lo que el usuario no pidio. write_file completo "
+                    "solo si el cambio es demasiado grande o disperso."
+                ),
+                "web_search": (
+                    "Busca informacion actual en internet (precios, resultados, noticias, versiones recientes, datos que "
+                    "puedan haber cambiado). NO la uses para pedidos de codigo o edicion de archivos (aunque mencionen "
+                    "'juego'), ni para matematica, conceptos generales o preguntas sobre archivos del workspace (para eso "
+                    "estan read_file/list_dir). Usa una consulta especifica y autocontenida, sin pronombres."
+                ),
+            }
         _decls = [
             {
                 "name": tool.get("name"),
-                "description": tool.get("description", ""),
+                "description": _lean_desc.get(tool.get("name")) or tool.get("description", ""),
                 "parameters": tool.get("input_schema") or {"type": "object", "properties": {}},
             }
             for tool in _base
@@ -2266,7 +2630,7 @@ class Orchestrator:
         "Clasificación: fast_path\n\n"
         "Mensaje: resolvé la integral de x^2 * sin(x)\n"
         "Clasificación: slow_path\n\n"
-        "Mensaje: escribí una función en Python que detecte ciclos en un "
+        "Mensaje: escribe una función en Python que detecte ciclos en un "
         "grafo dirigido\n"
         "Clasificación: slow_path\n\n"
         "Mensaje: gracias!\n"
@@ -2534,7 +2898,7 @@ class Orchestrator:
         "- El valor de \"search_terms\" debe ser COMO MÁXIMO 5 palabras clave (nombres "
         "propios, años, términos técnicos, entidades) separadas por espacios — NUNCA una "
         "oración completa, NUNCA una pregunta, sin verbos de acción (\"buscar\", "
-        "\"decime\", \"contame\") ni palabras de relleno (\"quién\", \"cuánto\", \"cómo\").\n"
+        "\"dime\", \"cuéntame\") ni palabras de relleno (\"quién\", \"cuánto\", \"cómo\").\n"
         "- Resolvé pronombres y referencias implícitas usando el contexto de la "
         "conversación, pero igual comprimí el resultado a solo palabras clave.\n"
         "- Si la pregunta del usuario no requiere información externa o en tiempo real, "
@@ -2550,7 +2914,7 @@ class Orchestrator:
         "Mensaje: y cuánto sale ahora\n"
         "JSON: {\"search_terms\": \"precio iPhone 17 Pro\"}\n\n"
         "Contexto: Hablamos de la final del Mundial 2026 entre España y Argentina.\n"
-        "Mensaje: contame de la final del mundial 2022, cómo fue\n"
+        "Mensaje: cuéntame de la final del mundial 2022, cómo fue\n"
         "JSON: {\"search_terms\": \"final Mundial 2022\"}\n"
         "(el mensaje trae su propio año, 2022, distinto al 2026 del contexto — el año del "
         "mensaje actual siempre gana; NUNCA devolver \"Mundial 2026\" acá.)"
@@ -2673,6 +3037,9 @@ class Orchestrator:
 
     def _wal_open_turn(self, turn_id: str, user_input: str) -> None:
         with contextlib.suppress(Exception):
+            import tools as _tools_mod
+            _tools_mod._TURN_ALLOWS_REMOVAL = bool(self._LANE_REMOVAL_RE.search(str(user_input or "")))
+        with contextlib.suppress(Exception):
             self._turn_profiler = TurnProfiler(turn_id)
         wal = getattr(self, "_wal", None)
         if wal is None:
@@ -2736,6 +3103,7 @@ class Orchestrator:
         web_search_fn: Optional[Callable[[str, Optional[str], Optional[Callable]], dict]] = None,
         cancel_flag: Optional[Any] = None,
         image_path: Optional[str] = None,
+        image_paths: Optional[List[str]] = None,
     ):
         """
         Generador único de PipelineEvent para un turno. `web_search_fn`
@@ -2756,6 +3124,18 @@ class Orchestrator:
         sobra y solo introduciría ruido en el prompt.
         """
         turn_id = str(uuid.uuid4())
+        try:
+            _sb = self.tools.sandbox
+            _sb.pedido_actual = str(user_input or "").split("[ARCHIVO ADJUNTO", 1)[0].split("Preferencias del usuario (aclaradas", 1)[0].strip()
+            _sb.resumen_actual = ""
+        except Exception:
+            pass
+        _turn_cost_start = float(self.cloud_usage_totals.get("cost_usd", 0.0) or 0.0)
+        self._turn_cost_start_value = _turn_cost_start
+        _turn_cost_flags = {"warned": False, "capped": False}
+
+        def _turn_spent() -> float:
+            return float(self.cloud_usage_totals.get("cost_usd", 0.0) or 0.0) - _turn_cost_start
 
         _ui_is_en = (getattr(self, "current_language", "Spanish") == "English")
         _intent_txt = {
@@ -2778,14 +3158,70 @@ class Orchestrator:
 
         log_buffer: list = []
         def log_cb(msg: str) -> None:
+            # EN VIVO (28-nov): si la interfaz dejo un receptor directo, la linea sale YA (antes esperaba al siguiente
+            # yield del generador y los pasos de una llamada larga llegaban todos juntos al final).
+            _sink = getattr(self, "_live_log_sink", None)
+            if _sink is not None:
+                try:
+                    _sink(msg)
+                    return
+                except Exception:
+                    pass
             log_buffer.append(msg)
 
         try:
             yield PipelineEvent(EventType.INTENT, ("🧠", _intent_txt["analyzing"]))
 
-            effective_lang = self._resolve_turn_language(user_input)
+            # Queja de comportamiento SIN nombrar archivo ("se mueve muy rapido"): el modelo, aun con herramientas, preguntaba
+            # "¿que archivo?". Se le adjunta el archivo mas probable (el ultimo editado en esta sesion, o el modificado mas
+            # recientemente) para que mire el codigo en vez de preguntar.
+            with contextlib.suppress(Exception):
+                _att = self._attach_complaint_file(user_input)
+                if _att != user_input:
+                    yield PipelineEvent(EventType.LOG, "[MEDIDA] Queja de comportamiento sin archivo: se asume %s" % _att[len(user_input):].strip())
+                    user_input = _att
 
-            if image_path:
+            _pend_ok = False
+            with contextlib.suppress(Exception):
+                _pend_txt, _pend_nota = self._aplicar_pendiente(user_input, self._resolve_turn_language(user_input))
+                if _pend_txt:
+                    yield PipelineEvent(EventType.LOG, _pend_nota)
+                    user_input = _pend_txt
+                    _pend_ok = True
+
+            self._turno_ajuste = False
+            self._turno_ajuste_ctx = ""
+            with contextlib.suppress(Exception):
+                _cont_txt, _cont_nota = (None, "") if _pend_ok else self._resolver_continuacion(user_input, self._resolve_turn_language(user_input))
+                if _cont_txt:
+                    yield PipelineEvent(EventType.LOG, _cont_nota)
+                    user_input = _cont_txt
+                elif _cont_nota:
+                    yield PipelineEvent(EventType.LOG, _cont_nota)
+
+            effective_lang = self._resolve_turn_language(user_input)
+            self._turn_no_write_tools = bool(self._is_terminal_paste(user_input) and self._terminal_env_only(user_input))
+
+            _gm_note = None
+            with contextlib.suppress(Exception):
+                _gm_note = self._handle_global_memory_request(user_input, effective_lang)
+            if _gm_note:
+                yield PipelineEvent(EventType.LOG, "[MEMORIA] memoria general actualizada")
+                user_input = f"{user_input}\n\n{_gm_note}"
+
+            # Varias imágenes adjuntas: `image_paths` (opcional). La primera
+            # sigue siendo `image_path` para todo el código existente; el
+            # resto solo se usa en el carril VISION. Con más de una imagen
+            # se omite la lectura OCR de "código en captura".
+            _extra_image_paths: List[str] = []
+            if image_paths:
+                _all_imgs = [p for p in image_paths if p]
+                if _all_imgs:
+                    if not image_path:
+                        image_path = _all_imgs[0]
+                    _extra_image_paths = [p for p in _all_imgs if p != image_path]
+
+            if image_path and not _extra_image_paths:
                 _code_fix_input, _code_fix_reason = self._maybe_prepare_code_fix_from_image(
                     user_input, image_path, effective_lang
                 )
@@ -2952,11 +3388,68 @@ class Orchestrator:
                 yield PipelineEvent(EventType.DONE, {"trace": None, "error": "cancelled"})
                 return
 
+            if os.environ.get("SOVNODE_PLUGINS", "1") != "0":   # 4-dic: plugins (skills) activos cuyas palabras aparecen en el pedido
+                _plg_nombres = []
+                with contextlib.suppress(Exception):
+                    import plugins_sov as _PLG
+                    _plg_bloque, _plg_nombres = _PLG.bloque_para(user_input)
+                    _plg_i0 = self._pos_adjunto(user_input)
+                    _plg_pedido = user_input if _plg_i0 < 0 else user_input[:_plg_i0]
+                    _cl_bloque, _cl_nombres = _PLG.bloque_claude(_plg_pedido, self._llamar_selector_plugins(effective_lang))
+                    if _cl_bloque:
+                        _plg_bloque += _cl_bloque
+                        _plg_nombres = list(_plg_nombres) + list(_cl_nombres)
+                    if _plg_bloque:
+                        _plg_i = self._pos_adjunto(user_input)
+                        user_input = (user_input if _plg_i < 0 else user_input[:_plg_i]) + _plg_bloque + ("" if _plg_i < 0 else user_input[_plg_i:])
+                if _plg_nombres:
+                    yield PipelineEvent(EventType.LOG, "[PLUGINS] activos para este pedido: %s" % ", ".join(_plg_nombres))
+                else:
+                    _plg_inst = []
+                    with contextlib.suppress(Exception):
+                        _plg_inst = _PLG.activos_claude()
+                    if _plg_inst:   # 4-dic: que se vea por que NO se uso un plugin instalado
+                        yield PipelineEvent(EventType.LOG, "[PLUGINS] instalados: %s; ninguno aplica a este pedido (no menciona su tema)" % ", ".join(_plg_inst))
+            _sp_rutas = None
+            if os.environ.get("SOVNODE_SPRITES", "1") != "0" and self._plugin_activo("sprites"):   # 3-dic: ENCENDIDO por defecto (pedido de Stephen); apagar: SOVNODE_SPRITES=0
+                with contextlib.suppress(Exception):
+                    _sp_rutas = self._rutas_para_sprites(user_input, image_path, _extra_image_paths)
+            if _sp_rutas:
+                # 3-dic: hoja de sprites + pedido de juego -> se recortan los sprites a <workspace>/imagenes/hojaN/ y el pedido sigue al carril de
+                # proyecto con las rutas exactas (y que animacion es cada grupo, segun una llamada corta de vision). Si la hoja vino en el mensaje
+                # ANTERIOR ("hazme un plataformero" -> "adelante, usa todos sus sprites"), se usa esa.
+                _sp_txt, _sp_nota = None, ""
+                with contextlib.suppress(Exception):
+                    _sp_txt, _sp_nota = self._sprites_para_juego(user_input, _sp_rutas, effective_lang, log_cb)
+                if _sp_txt:
+                    self._ultima_imagen_turno = None   # ya se uso: los pedidos siguientes ("ponle enemigos") no vuelven a recortar
+                    yield PipelineEvent(EventType.LOG, _sp_nota)
+                    user_input = _sp_txt
+                    image_path = None
+                    _extra_image_paths = []
+            if image_path and os.environ.get("SOVNODE_IMAGEN_A_PAGINA", "1") != "0":
+                # Imagen + pedido de crear o cambiar una pagina: la imagen se guarda en el workspace (imagenes/...), una llamada corta
+                # la describe y el pedido sigue al carril de paginas con la ruta exacta. Antes iba al carril de vision: solo describia
+                # la imagen, a veces se cortaba (900 tokens) sin crear nada, y la pagina usaba un 'logo.png' que no existia.
+                _img_txt, _img_nota = None, ""
+                with contextlib.suppress(Exception):
+                    _img_txt, _img_nota = self._imagen_para_pagina(user_input, [image_path] + list(_extra_image_paths), effective_lang, log_cb)
+                if _img_txt:
+                    yield PipelineEvent(EventType.LOG, _img_nota)
+                    user_input = _img_txt
+                    image_path = None
+                    _extra_image_paths = []
             if image_path:
                 yield PipelineEvent(EventType.INTENT, ("🖼️", _intent_txt["vision"]))
                 try:
                     with open(image_path, "rb") as _img_f:
                         image_b64 = base64.b64encode(_img_f.read()).decode("ascii")
+                    _images_b64 = [image_b64]
+                    for _extra_p in _extra_image_paths:
+                        with open(_extra_p, "rb") as _img_f2:
+                            _images_b64.append(
+                                base64.b64encode(_img_f2.read()).decode("ascii")
+                            )
                 except Exception as exc:
                     vision_err = (
                         f"[ERROR] No se pudo leer la imagen adjunta: {exc}"
@@ -2973,11 +3466,31 @@ class Orchestrator:
                 vision_model = (
                     self.cloud_model_id if _vision_use_cloud else self.vision_model
                 )
+                if not _vision_use_cloud and len(_images_b64) > 1:
+                    # El modelo local de visión solo recibe una imagen.
+                    _images_b64 = _images_b64[:1]
+                    log_cb("Vision local: solo se analiza la primera imagen.")
+                _vision_prompt = self._build_vision_prompt(user_input, effective_lang)
+                if _vision_use_cloud and os.environ.get("SOVNODE_VISION_CONTEXT", "1") != "0":
+                    # MEDIDO (2026-11-19): la ruta de imagen mandaba SOLO el texto del mensaje (62 caracteres) y el modelo
+                    # "olvidaba" toda la conversacion (mario.py, lo propuesto). Con el modelo de la nube (que si entiende
+                    # contexto) se le agrega la conversacion reciente.
+                    _snip = self._conversation_snippet()
+                    if _snip:
+                        _vision_prompt = (
+                            ("Conversation so far (the user's message refers to it):\n%s\n\nThe user now attaches an image and writes: %s\n"
+                             "Use the conversation to understand the request. If it requires changing a file discussed above, say exactly "
+                             "what you would change and ask the user to confirm." % (_snip, _vision_prompt))
+                            if effective_lang == "English" else
+                            ("Conversación hasta ahora (el mensaje del usuario se refiere a ella):\n%s\n\nAhora el usuario adjunta una imagen y escribe: %s\n"
+                             "Usa la conversación para entender el pedido. Si hay que cambiar un archivo del que se habló, decí exactamente "
+                             "qué cambiarías y pedí que confirme con un «sí»." % (_snip, _vision_prompt))
+                        )
                 vision_stream = self._stream_llm_raw(
-                    self._build_vision_prompt(user_input, effective_lang),
+                    _vision_prompt,
                     target_model=vision_model,
                     lang_override=effective_lang,
-                    images=[image_b64],
+                    images=_images_b64,
                     system_override=self._get_vision_system_prompt(effective_lang),
                     num_predict_override=MemoryGovernor.fastpath_num_predict(),
                     stop=self._ANSWER_RESTART_STOP_SEQUENCES,
@@ -3101,6 +3614,24 @@ class Orchestrator:
                     web_context_used=False, knowledge_node_persisted=False,
                     logical_status="coherent", final_response=vision_final,
                     total_elapsed_ms=0.0, model_used=vision_model,
+                )
+                yield PipelineEvent(EventType.DONE, {"trace": trace, "error": ""})
+                return
+
+            if self._is_undo_request(user_input):
+                resp = self._do_undo(effective_lang, log_cb)
+                self._wal_phase(turn_id, "undo_local", chars=len(resp))
+                yield PipelineEvent(EventType.LOG, "[MEDIDA] Deshacer local: se restaura la copia previa del archivo, sin llamar al modelo.")
+                yield PipelineEvent(EventType.TOKEN, (resp, ""))
+                self.memory_graph.store_turn(turn_id, "user", user_input)
+                self.memory_graph.store_turn(str(uuid.uuid4()), "assistant", resp)
+                self._wal_close_turn(turn_id, resp, decision.path.value)
+                trace = TurnTrace(
+                    turn_id=turn_id, user_input=user_input, routing_decision=decision,
+                    outcome=TurnOutcome.FAST_PATH_DIRECT, engine_results=[],
+                    web_context_used=False, knowledge_node_persisted=False,
+                    logical_status="coherent", final_response=resp,
+                    total_elapsed_ms=0.0, model_used="local-undo",
                 )
                 yield PipelineEvent(EventType.DONE, {"trace": trace, "error": ""})
                 return
@@ -3327,7 +3858,12 @@ class Orchestrator:
                     )
 
             history_limit = 4 if decision.path == RoutePath.FAST_PATH else 8
+            if os.environ.get("SOVNODE_CONV_MEMORY", "1") != "0":
+                history_limit = max(history_limit, 8)
             recent_turns = self.memory_graph.get_recent_history(limit=history_limit)
+            if os.environ.get("SOVNODE_CONV_MEMORY", "1") != "0":
+                with contextlib.suppress(Exception):
+                    recent_turns = self.conversation_memory.recent_window() or recent_turns
             recent_turns = self._truncate_history_entries(recent_turns)
             compacted_context = "\n".join(recent_turns)
             metacognitive_context = ""
@@ -3341,6 +3877,10 @@ class Orchestrator:
             compacted_context, web_context_str, metacognitive_context = self._trim_context_to_budget(
                 user_input, compacted_context, web_context_str, metacognitive_context
             )
+            # MEMORIA DE CONVERSACION (ancla + medio): se antepone DESPUES del recorte, que corta por el principio.
+            if os.environ.get("SOVNODE_CONV_MEMORY", "1") != "0":
+                with contextlib.suppress(Exception):
+                    compacted_context = self.conversation_memory.block() + compacted_context
 
             if cancelled():
                 yield PipelineEvent(EventType.DONE, {"trace": None, "error": "cancelled"})
@@ -3372,6 +3912,14 @@ class Orchestrator:
             is_fast_gen = decision.path == RoutePath.FAST_PATH
 
             gen_context = compacted_context
+            try:
+                if self._local_profile_active() and self._turn_wants_file_tools(user_input, decision):
+                    _ctx_antes = len(gen_context)
+                    gen_context = self._local_trim_context(gen_context)
+                    if len(gen_context) != _ctx_antes:
+                        yield PipelineEvent(EventType.LOG, "[PERFIL-LOCAL] contexto recortado %d -> %d caracteres" % (_ctx_antes, len(gen_context)))
+            except Exception:
+                pass
             if SignalTag.FACTUAL_ENUMERATION in decision.tags:
                 gen_context += self._factual_enumeration_caution(effective_lang)
             # Blindaje de operaciones de archivo (2026-09-03): el aviso viejo
@@ -3505,7 +4053,9 @@ class Orchestrator:
 
             skeleton_match = self._resolve_skeleton_match(user_input, decision)
 
-            formula_discovery_match = self._resolve_formula_discovery_match(user_input, decision)
+            # el texto de un ARCHIVO ADJUNTO no cuenta: un documento con la palabra "formula" desviaba pedidos de crear/mejorar paginas
+            # al atajo de formulas y bloqueaba los carriles (visto el 28 nov con SOVNODE_ESTADO_COMPLETO.md adjunto)
+            formula_discovery_match = self._resolve_formula_discovery_match(str(user_input).split("[ARCHIVO ADJUNTO", 1)[0].strip() or user_input, decision)
 
             # BLINDAJE (pedido explícito del usuario, 2026-09-15 --
             # "me encanta la idea dos, si el script supera las 100
@@ -3861,10 +4411,60 @@ class Orchestrator:
             )
             if is_file_write or is_file_read:
                 gen_system = self._get_file_ops_system_prompt(effective_lang)
+            gen_system = self._lean_cloud_base(gen_system, effective_lang)
             if _suppress_write_file_for_turn:
                 gen_system = gen_system + self._write_file_suppression_prompt_override(
                     effective_lang
                 )
+            if self._is_terminal_paste(user_input):
+                gen_system = gen_system + self._terminal_paste_directive(effective_lang, self._terminal_env_only(user_input))
+            if effective_lang != "English" and os.environ.get("SOVNODE_TUTEO", "1") != "0":
+                gen_system = gen_system + ("\n\nREGISTRO: habla de tu (espanol neutro), nunca con voseo: "
+                                           "'puedes', 'prueba', 'si quieres', no 'podes', 'proba', 'si queres'.")
+            try:
+                _gc = _guia_codigo(user_input, effective_lang)
+                if _gc:
+                    gen_system = gen_system + _gc
+                    yield PipelineEvent(EventType.LOG, "[CALIDAD] guia de calidad de codigo añadida (%d caracteres)" % len(_gc))
+            except Exception:
+                pass
+            try:   # 30-nov: con el workspace apagado el carril de proyecto no corre; las guias medidas (diseno web, juego en HTML, presupuesto) van aqui
+                _gx = _guias_chat_extra(user_input, effective_lang)
+                if _gx:
+                    gen_system = gen_system + _gx
+                    yield PipelineEvent(EventType.LOG, "[CALIDAD] guias de chat (diseno/juego HTML/presupuesto) añadidas (%d caracteres)" % len(_gx))
+            except Exception:
+                pass
+            try:
+                _guia = _estilo_guia(user_input, effective_lang, ayudas_ok=self._workspace_tools_are_enabled())
+                if _guia:
+                    if "juego_ayudas" in _guia:
+                        _dst = self.tools.sandbox.validate_path("juego_ayudas.py")
+                        if not _dst.exists():
+                            import shutil as _sh
+                            _sh.copyfile(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "juego_ayudas.py"), str(_dst))
+                    gen_system = gen_system + _guia
+                    yield PipelineEvent(EventType.LOG, "[ESTILO] guia visual añadida al pedido (%d caracteres)" % len(_guia))
+            except Exception:
+                pass
+            try:
+                if (os.environ.get("SOVNODE_NARRATE", "1") != "0"
+                        and getattr(self, "cloud_backend_enabled", False)
+                        and getattr(self, "cloud_api_key", None)
+                        and not self._is_terminal_paste(user_input)
+                        and self._turn_wants_any_tool(user_input, decision)):
+                    gen_system = gen_system + self._narration_directive(effective_lang)
+                    import local_edit as _LE
+                    if _LE.is_edit_request(user_input):
+                        gen_system = gen_system + self._action_directive(effective_lang)
+            except Exception:
+                pass
+            try:
+                if self._local_profile_active():
+                    yield PipelineEvent(EventType.LOG, "[PERFIL-LOCAL] entrada estimada (~tokens): sistema=%d, contexto=%d, prompt_total=%d" % (
+                        len(gen_system) // 3, len(gen_context) // 3, (len(gen_system) + len(prompt)) // 3))
+            except Exception:
+                pass
             # BLINDAJE (MEDIDO — repro directo contra Ollama, 2026-09-03):
             # `qwen2.5-coder:7b` sigue devolviendo "Lo siento, no puedo
             # asistir con eso" a "creá un Flappy Bird y guardalo en
@@ -3934,6 +4534,19 @@ class Orchestrator:
                 or "[ARCHIVO ADJUNTO:" in user_input
                 or "```" in user_input
             )
+            # MEDIDO (benchmark 2026-11-17, traza de leer/buscar): una PREGUNTA sobre un archivo
+            # existente ("cual es el valor de X en a.py") recibia el bloque [PRESUPUESTO DE SALIDA]
+            # pensado para crear juegos (~1400 caracteres) y subia el esfuerzo elegido. No escribe
+            # codigo: no hace falta presupuesto de generacion.
+            if (
+                _wants_codegen_budget
+                and not is_file_write
+                and "[ARCHIVO ADJUNTO:" not in user_input
+                and "```" not in user_input
+                and os.environ.get("SOVNODE_READ_QUESTION_BUDGET", "1") != "0"
+                and self._is_existing_file_question(user_input)
+            ):
+                _wants_codegen_budget = False
             # BLINDAJE (2026-09-16, sesión de Cowork -- pedido explícito del
             # usuario, ver el docstring de `_estimate_min_viable_codegen_
             # tokens`): el bloque [OUTPUT BUDGET]/[PRESUPUESTO DE SALIDA` de
@@ -4075,7 +4688,13 @@ class Orchestrator:
                             turn_id, "codegen_budget_infeasible",
                             ceiling=gen_predict, floor=_min_viable_floor,
                         )
-                elif not is_file_write and not self._is_file_read_turn(user_input, decision):
+                elif (
+                    not is_file_write
+                    and not self._is_file_read_turn(user_input, decision)
+                    # Editar un archivo existente: la salida es solo el cambio (old_str/new_str), no el archivo
+                    # entero -- no hace falta subir el presupuesto elegido (ej. "Bajo"); lo grande va en la ENTRADA.
+                    and not self._resolve_modify_target(user_input, True)[1]
+                ):
                     # BLINDAJE (2026-09-19, patch_orchestrator111 -- pedido
                     # explícito del usuario, reportado con captura+log:
                     # "explain the mario code of the workspace" (workspace
@@ -4261,7 +4880,8 @@ class Orchestrator:
                         if effective_lang == "English" else
                         f"[PRESUPUESTO] categoría={_codegen_budget_category} techo={gen_predict}tok "
                         f"piso={_min_viable_floor}tok objetivo={_codegen_soft_target_tokens}tok "
-                        f"tope_entidades={_codegen_entity_cap}"
+                        f"tope_entidades={_codegen_entity_cap} | analizado: {len(user_input)} car., de ellos "
+                        f"{(len(user_input) - user_input.find('[ARCHIVO ADJUNTO:')) if '[ARCHIVO ADJUNTO:' in user_input else 0} de adjunto"
                     ),
                 )
                 if not is_file_write:
@@ -4313,7 +4933,7 @@ class Orchestrator:
                             f"una entidad en pantalla) -- te quedan "
                             f"~{_codegen_extra_budget} tokens para todo lo "
                             "demás. Si esto incluye bots, enemigos, o cualquier "
-                            f"entidad con IA que se mueva, usá COMO MÁXIMO "
+                            f"entidad con IA que se mueva, usa COMO MÁXIMO "
                             f"{_codegen_entity_cap} de ellas, cada una con la lógica "
                             "de movimiento más simple posible (ir directo hacia un "
                             "objetivo en cada frame -- nada de pathfinding, listas "
@@ -4466,6 +5086,7 @@ class Orchestrator:
                                 # no alcanza y no hay ningún tool_call que
                                 # rescatar.
                                 + (
+                                    self._BROAD_TEXT_EN if self._wants_broad_improvement(user_input) else
                                     " If the request is broad or doesn't say "
                                     "exactly what to change ('improve the "
                                     "code', 'make it better', and similar), do "
@@ -4542,7 +5163,7 @@ class Orchestrator:
                                 "el contexto mínimo necesario para que old_str "
                                 "sea único) siempre es mejor que uno grande que "
                                 "repite código sin tocar. Si el pedido toca varios "
-                                "lugares sin relación entre sí, usá la lista "
+                                "lugares sin relación entre sí, usa la lista "
                                 "'edits' con un par old_str/new_str chico POR "
                                 "LUGAR en vez de un solo par gigante que abarque "
                                 "todo lo que hay en el medio. Nunca reincluyas "
@@ -4557,7 +5178,7 @@ class Orchestrator:
                                     "existentes), con este presupuesto entran "
                                     f"realistamente COMO MÁXIMO ~{_codegen_entity_cap} "
                                     "pieza(s) chica(s) nueva(s). Si el pedido "
-                                    "pide más que eso, agregá las más "
+                                    "pide más que eso, agrega las más "
                                     "importantes ahora (cada una como su "
                                     "propio par old_str/new_str en 'edits') y "
                                     "dejá el resto para un próximo mensaje, en "
@@ -4572,6 +5193,7 @@ class Orchestrator:
                                     "salteala y tocá solo lo que ya existe."
                                 )
                                 + (
+                                    self._BROAD_TEXT_ES if self._wants_broad_improvement(user_input) else
                                     " Si el pedido es amplio o no dice "
                                     "exactamente qué cambiar ('mejorá el "
                                     "código', 'hacelo mejor' y similares), NO "
@@ -4585,7 +5207,7 @@ class Orchestrator:
                                     "alto valor (una corrección real de un "
                                     "bug, una pieza de funcionalidad central "
                                     "que falte, una ineficiencia clara) y "
-                                    "hacé SOLO ese cambio, con old_str "
+                                    "haz SOLO ese cambio, con old_str "
                                     "cubriendo lo mínimo necesario para eso."
                                 )
                                 + (
@@ -4596,7 +5218,7 @@ class Orchestrator:
                                     "clase/definición de una entidad nueva, "
                                     "dónde se instancia, su llamada de "
                                     "actualización por cuadro, su llamada de "
-                                    "dibujo por cuadro), igual usá 'edits' con "
+                                    "dibujo por cuadro), igual usa 'edits' con "
                                     "un par old_str/new_str chico POR lugar -- "
                                     "nunca un solo par old_str/new_str que "
                                     "abarque desde el primer lugar hasta el "
@@ -4609,7 +5231,12 @@ class Orchestrator:
                                 )
                             )
                         )
-                    else:
+                    # EXPERIMENTO (copia, 27 nov): este bloque esta escrito para JUEGOS (ventana, bucle de eventos, bots,
+                    # "no agregues menus/puntaje/docstrings"). En el benchmark de 34 ejercicios (algoritmos puros) llegaba a
+                    # 39 de 57 primeras llamadas y el camino normal resolvia 20/34 contra 29/34 de la llamada directa.
+                    # SOVNODE_BUDGET_SOLO_JUEGOS=0 restaura el comportamiento anterior (para comparar A/B).
+                    elif (os.environ.get("SOVNODE_BUDGET_SOLO_JUEGOS", "1") != "1"
+                          or _PEDIDO_JUEGO_RE.search(str(user_input or ""))):
                         prompt = prompt + (
                             (
                                 "\n\n[OUTPUT BUDGET] HARD LIMIT: the `content` "
@@ -4689,6 +5316,7 @@ class Orchestrator:
                                     "difference between finishing inside the "
                                     "limit and getting cut off mid-file."
                                     if getattr(self, "cloud_output_budget_cents", 1) <= 1
+                                    and (gen_predict <= 4000 or os.environ.get("SOVNODE_LOW_CLASS_BAN_ALWAYS") == "1")
                                     else ""
                                 )
                             ) if effective_lang == "English" else (
@@ -4710,7 +5338,7 @@ class Orchestrator:
                                 "setup, el loop de eventos, una entidad en pantalla) -- "
                                 f"te quedan ~{_codegen_extra_budget} tokens para todo lo "
                                 "demás. Si esto incluye bots, enemigos, o cualquier "
-                                f"entidad con IA que se mueva, usá COMO MÁXIMO "
+                                f"entidad con IA que se mueva, usa COMO MÁXIMO "
                                 f"{_codegen_entity_cap} de ellas, cada una con la lógica "
                                 "de movimiento más simple posible (ir directo hacia un "
                                 "objetivo en cada frame -- nada de pathfinding, listas "
@@ -4757,6 +5385,7 @@ class Orchestrator:
                                     "terminar dentro del límite y cortarte a "
                                     "mitad de archivo."
                                     if getattr(self, "cloud_output_budget_cents", 1) <= 1
+                                    and (gen_predict <= 4000 or os.environ.get("SOVNODE_LOW_CLASS_BAN_ALWAYS") == "1")
                                     else ""
                                 )
                             )
@@ -4793,7 +5422,50 @@ class Orchestrator:
                 or force_web_search
                 or is_file_write
             )
-            if skeleton_match is not None:
+            _typo_raw = None
+            if (
+                skeleton_match is None
+                and not formula_discovery_match      # puede ser un valor "falso" que no es None (la cadena usa `elif formula_discovery_match`)
+                and not locals().get("_codegen_budget_infeasible", False)
+            ):
+                _typo_raw = self._local_typographer(user_input, effective_lang, active_model, log_cb)
+            _lane_used = False
+            if os.environ.get("SOVNODE_PROJECT_LANE", "1") == "1":
+                with contextlib.suppress(Exception):
+                    import project_lane as _PLt
+                    _PLt.traza("gancho: is_file_write=%s typo_raw=%s skeleton=%s formula=%s infeasible=%s pedido=%r" % (
+                        is_file_write, _typo_raw is not None, skeleton_match is not None, bool(formula_discovery_match),
+                        locals().get("_codegen_budget_infeasible", False), str(user_input)[:80]))
+            # 27 nov: el carril de proyecto NO exige is_file_write (en "crea un juego de poker 3D" salia False y el carril nunca entraba)
+            if (
+                _typo_raw is None
+                and skeleton_match is None
+                and not formula_discovery_match
+                and not locals().get("_codegen_budget_infeasible", False)
+                and os.environ.get("SOVNODE_PROJECT_LANE", "1") == "1"
+            ):
+                _typo_raw = self._project_lane(user_input, effective_lang, active_model, log_cb, turn_id)
+                _lane_used = _typo_raw is not None
+            if (
+                _typo_raw is None
+                and skeleton_match is None
+                and not formula_discovery_match
+                and not locals().get("_codegen_budget_infeasible", False)
+                and is_file_write
+            ):
+                _typo_raw = self._single_shot_lane(user_input, effective_lang, active_model, log_cb, turn_id)
+                _lane_used = _typo_raw is not None
+            if _typo_raw is not None:
+                raw_response = _typo_raw
+                done_reason = "stop"
+                self._wal_phase(turn_id, "single_shot_lane" if _lane_used else "local_typographer")
+                yield PipelineEvent(
+                    EventType.LOG,
+                    ("[CARRIL UNICO] una sola llamada sin herramientas: el modelo devolvio el archivo completo y Python lo reviso."
+                     if _lane_used else
+                     "Carril local de Python: leyó el archivo y armó/validó el trabajo; el modelo solo decidió lo mínimo."),
+                )
+            elif skeleton_match is not None:
                 _sk_path, _sk = skeleton_match
                 # BUG REAL, MEDIDO (2026-09-16, patch_orchestrator41.py):
                 # con el toggle de workspace apagado, un write_file
@@ -4866,7 +5538,7 @@ class Orchestrator:
                         "funcionalidad real. Pedímelo de nuevo con un "
                         "presupuesto de salida más alto (el selector "
                         "\"Presupuesto de Sonnet\", si Cloud está activo), o "
-                        "pedime algo con menos alcance."
+                        "pídeme algo con menos alcance."
                     )
                 )
                 done_reason = "stop"
@@ -4884,6 +5556,55 @@ class Orchestrator:
                         "Atajo local: presupuesto de salida por debajo del "
                         "piso técnico mínimo para este pedido -- cero "
                         "tokens de generación del LLM."
+                    ),
+                )
+            elif (
+                ramble_prone and not is_fast_gen and not is_file_write and not is_file_read
+                # BLINDAJE: la auto-consistencia (2 borradores + síntesis) triplica
+                # las llamadas al modelo. En Ollama local eso es gratis en dólares
+                # (solo tiempo de GPU) -- pero si el usuario tiene el modo Cloud
+                # activo (su propia key de Claude/Gemini), esas 3 pasadas se
+                # facturan de verdad. Sin este chequeo, activar Cloud triplicaría
+                # en silencio el costo real de cualquier turno slow_path, sin que
+                # el usuario lo haya pedido -- se mantiene la única pasada de
+                # siempre cuando Cloud está activo, salvo que se decida lo
+                # contrario explícitamente.
+                and not (self.cloud_backend_enabled and self.cloud_api_key)
+            ):
+                # Auto-consistencia (Tree-of-Thoughts) para slow_path
+                # genérico -- el router (_classify_turn) ya identificó
+                # este turno como ambiguo/complejo (no trivial, no
+                # archivo). `ramble_prone` ya fuerza esta rama a generar
+                # de forma bloqueante en vez de streaming (ver el
+                # comentario justo arriba sobre por qué un JSON de
+                # tool-call no puede pintarse en pantalla), así que
+                # reemplazar la única llamada al LLM por 2 borradores
+                # independientes (temperaturas 0.2/0.7) + 1 síntesis no
+                # cambia la UX (el usuario espera igual, bloqueante,
+                # hasta tener la respuesta completa) -- solo cambia
+                # CUÁNTO se piensa antes de mostrarla. 3 pasadas del
+                # MISMO modelo local en vez de 1, pagadas en tiempo de
+                # GPU (no hay costo en tokens de pago: todo esto corre
+                # local). `_tree_of_thought_reasoning` ya existía en este
+                # archivo (ver su docstring, "Reservado a
+                # SLOW_PATH_GENERIC_REASONING") pero nunca se llamaba
+                # desde ningún lado -- esto es la integración real que
+                # faltaba, no una función nueva.
+                raw_response, _tot_agreement = self._tree_of_thought_reasoning(
+                    prompt, active_model,
+                    context_chars=len(gen_context),
+                    lang=effective_lang, has_web_evidence=web_success,
+                    log_cb=log_cb,
+                )
+                done_reason = "tot_synthesis"
+                yield PipelineEvent(
+                    EventType.LOG,
+                    (
+                        f"Slow-path: resolved with 2 independent drafts + synthesis "
+                        f"(branch agreement={_tot_agreement:.2f}) instead of a single pass."
+                        if effective_lang == "English" else
+                        f"Carril lento: resuelto con 2 borradores independientes + síntesis "
+                        f"(acuerdo entre ramas={_tot_agreement:.2f}) en vez de una sola pasada."
                     ),
                 )
             elif ramble_prone:
@@ -5037,7 +5758,7 @@ class Orchestrator:
                     )
                 elif _cloud_active and _ceiling_tool_name == "edit_file":
                     self._wal_phase(turn_id, "edit_file_ceiling_local_rescue", path=_ceiling_path)
-                    self._log_edit_file_ceiling_diag(tool_call, turn_id, inloop=False)
+                    self._log_edit_file_ceiling_diag(tool_call, turn_id, inloop=False, raw_text=raw_response)
                     yield PipelineEvent(
                         EventType.LOG,
                         (
@@ -5094,6 +5815,7 @@ class Orchestrator:
                 and wants_file_tools
                 and not cancelled()
                 and not _codegen_budget_infeasible
+                and locals().get("_typo_raw") is None   # el carril local (Lector) ya respondio: no rescatar con una 2a pasada de ~70 s
             ):
                 salvage_call, salvage_raw = self._salvage_file_operation(
                     user_input, raw_response, decision, effective_lang,
@@ -5160,6 +5882,7 @@ class Orchestrator:
             last_tool_name: Optional[str] = None
             consecutive_same_tool_calls = 0
             tool_pass = 0
+            _readonly_passes = 0
             _tool_history_entries: List[str] = []
             # BLINDAJE (2026-09-17, patch_orchestrator56 -- ver el docstring
             # del patch para el diagnóstico completo): cuando el guardia
@@ -5178,6 +5901,18 @@ class Orchestrator:
             # explicacion propia -- en vez de mostrar el volcado crudo del
             # archivo leido como si fuera "la respuesta".
             _last_file_op_confirmation: Optional[Tuple[str, str]] = None
+            # MEDIDO (benchmark multi-archivo 2026-11-17, "cascada"): tras el PRIMER edit_file exitoso el resto del
+            # turno se trataba como pasada final y el renombrado en todo el proyecto quedaba a medias. Si el pedido
+            # abarca varios archivos/usos, se permite seguir editando (los topes de pasadas y costo siguen vigentes).
+            _multi_target_request = bool(
+                self._MULTI_TARGET_RE.search(user_input or "")
+                and os.environ.get("SOVNODE_MULTI_EDIT", "1") != "0"
+            )
+            # MEDIDO (cascada #3): leer 5 archivos de a uno gasto 5 de las 8 pasadas permitidas; en la pasada 8 el
+            # modelo se vio obligado a cerrar y AFIRMO haber actualizado archivos que no toco. Para pedidos que abarcan
+            # varios archivos se amplian los topes de pasadas (el tope de costo por turno sigue vigente).
+            _max_total_passes = self.MAX_TOTAL_TOOL_PASSES + (6 if _multi_target_request else 0)
+            _max_auto_passes = self.MAX_AUTONOMOUS_TOOL_PASSES + (2 if _multi_target_request else 0)
             # BLINDAJE (2026-09-18, patch_orchestrator61 -- ver el docstring
             # completo más abajo, junto a donde se asigna): ruta del último
             # archivo NUEVO escrito con éxito por este mismo turno -- para
@@ -5188,10 +5923,27 @@ class Orchestrator:
             while tool_call and not cancelled():
                 tool_pass += 1
                 tool_name = tool_call.get("tool", "?")
+                if tool_name in ("read_file", "list_dir"):
+                    _readonly_passes += 1
+                _eff_tool_pass = tool_pass - min(_readonly_passes, self.MAX_FREE_READ_PASSES)
+                _spent_now = _turn_spent()
+                if _spent_now >= self.TURN_COST_WARN_USD and not _turn_cost_flags["warned"]:
+                    _turn_cost_flags["warned"] = True
+                    yield PipelineEvent(
+                        EventType.LOG,
+                        f"[ALARMA] Este turno ya costo ${_spent_now:.3f} (aviso a ${self.TURN_COST_WARN_USD:.2f}, "
+                        f"tope duro ${self.TURN_COST_CAP_USD:.2f}) y va en la pasada {tool_pass}.",
+                    )
+                # Firma = herramienta + parametros: leer rangos DISTINTOS de un
+                # archivo grande (start_line/end_line) es progreso, no bucle.
+                try:
+                    _sig = (tool_name, json.dumps(tool_call.get("parameters", {}), sort_keys=True, default=str))
+                except Exception:
+                    _sig = (tool_name, "")
                 consecutive_same_tool_calls = (
-                    consecutive_same_tool_calls + 1 if tool_name == last_tool_name else 1
+                    consecutive_same_tool_calls + 1 if _sig == last_tool_name else 1
                 )
-                last_tool_name = tool_name
+                last_tool_name = _sig
 
                 if consecutive_same_tool_calls > self.MAX_CONSECUTIVE_SAME_TOOL_CALLS:
                     self._wal_phase(
@@ -5214,20 +5966,163 @@ class Orchestrator:
                     )
                     break
 
+                # PASOS EN VIVO para la UI (2026-11-16): texto que el modelo escribio antes de la
+                # herramienta (su plan) y una descripcion legible de lo que se va a ejecutar.
+                try:
+                    _say = str(raw_response or "").split("```", 1)[0].strip()
+                    if _say:
+                        yield PipelineEvent(EventType.LOG, "[MODELO] " + _say[:500].replace("\n", " "))
+                    _pp = tool_call.get("parameters", {}) or {}
+                    _bits = [str(_pp.get("path") or _pp.get("command") or "")[:80]]
+                    if _pp.get("start_line") or _pp.get("end_line"):
+                        _bits.append(f"lineas {_pp.get('start_line', '?')}-{_pp.get('end_line', '?')}")
+                    _n_ed = len(_pp.get("edits") or []) if isinstance(_pp.get("edits"), list) else 0
+                    if _n_ed:
+                        _bits.append(f"{_n_ed} cambios")
+                    yield PipelineEvent(
+                        EventType.LOG,
+                        f"[PASO] {tool_name} " + " · ".join(b for b in _bits if b),
+                    )
+                except Exception:
+                    pass
                 yield PipelineEvent(
                     EventType.TOOL_CALL_START, tool_call,
                     meta={"name": tool_name, "pass": tool_pass, "max_passes": self.MAX_AUTONOMOUS_TOOL_PASSES},
                 )
-                self._wal_phase(turn_id, "tool_call", tool=tool_name, pass_number=tool_pass)
+                self._wal_phase(
+                    turn_id, "tool_call", tool=tool_name, pass_number=tool_pass,
+                    **self._tool_call_size_stats(tool_call),
+                )
+                # copia del archivo ANTES de un write_file: sin ella el "Cambio real" no puede decir que cambio de verdad
+                self._pre_write_snap = None
+                self._pre_edit_snap = None
+                if tool_name in ("write_file", "edit_file"):
+                    with contextlib.suppress(Exception):
+                        _pw = str((tool_call.get("parameters", {}) or {}).get("path", "") or "")
+                        _prev = self._read_workspace_file_full(_pw) if self._sandbox_file_exists(_pw) else None
+                        self._pre_edit_snap = (_pw, _prev)
+                        if tool_name == "write_file":
+                            self._pre_write_snap = (_pw, _prev or "")
                 with self._profile_stage("tools", tool=tool_name):
                     tool_result = self.execute_tool_from_call(
                         tool_call, lang=effective_lang, log_cb=log_cb,
                     )
+                with contextlib.suppress(Exception):      # pila de "deshacer": version del archivo ANTES de cada edicion exitosa
+                    _pe = getattr(self, "_pre_edit_snap", None)
+                    if _pe and _pe[1] is not None and re.search(r"exitosamente|successfully", str(tool_result), re.I):
+                        _st = getattr(self, "_undo_stack", None)
+                        if _st is None:
+                            self._undo_stack = _st = []
+                        _st.append((_pe[0], _pe[1]))
+                        del _st[:-20]
+                if (
+                    tool_name == "list_dir"
+                    and _multi_target_request
+                    and os.environ.get("SOVNODE_AUTO_READ_PROJECT", "1") != "0"
+                ):
+                    try:
+                        _auto_txt, _auto_n = self._auto_read_project_files(tool_call)
+                        if _auto_n:
+                            tool_result = f"{tool_result}\n\n{_auto_txt}"
+                            yield PipelineEvent(
+                                EventType.LOG,
+                                f"[MEDIDA] Lectura automatica del proyecto: {_auto_n} archivo(s) leidos en esta misma pasada "
+                                "(evita una pasada por archivo).",
+                            )
+                    except Exception:
+                        pass
+                # AHORRO (20 nov 2026): list_dir solo hace falta de verdad cuando hay que ELEGIR archivo. Si la raiz
+                # tiene UN solo archivo de codigo (y el usuario no pidio listar), se adjunta su contenido en la misma
+                # pasada y se evita la llamada extra "read_file". SOVNODE_AUTO_READ_SINGLE=0 lo desactiva.
+                if (
+                    tool_name == "list_dir"
+                    and not _multi_target_request
+                    and os.environ.get("SOVNODE_AUTO_READ_SINGLE", "1") != "0"
+                    and not re.search(
+                        r"qu[eé]\s+(?:archivos|hay|contiene)|list(?:a|ar|ame|e)\b|\bls\b|what\s+files|show\s+(?:me\s+)?(?:the\s+)?files|"
+                        r"carpeta|folder|directorio|directory",
+                        user_input or "", re.IGNORECASE)
+                ):
+                    try:
+                        _a1_txt, _a1_n = self._auto_read_project_files(tool_call)
+                        if _a1_n == 1 and "\n\n" in _a1_txt:
+                            tool_result = (
+                                f"{tool_result}\n\n[Lectura automatica del unico archivo de codigo del proyecto "
+                                "(ahorra una pasada de read_file).]\n\n" + _a1_txt.split("\n\n", 1)[1]
+                            )
+                            yield PipelineEvent(
+                                EventType.LOG,
+                                "[MEDIDA] Lectura automatica: un solo archivo de codigo en el workspace, leido en la misma pasada.",
+                            )
+                    except Exception:
+                        pass
                 self._wal_phase(turn_id, "tool_result", tool=tool_name, chars=len(str(tool_result)))
                 yield PipelineEvent(
                     EventType.TOOL_CALL_RESULT, tool_result,
                     meta={"name": tool_name, "pass": tool_pass},
                 )
+                try:
+                    _hall = self._tool_finding(tool_name, tool_call.get("parameters", {}) or {}, tool_result, effective_lang)
+                    if _hall:
+                        yield PipelineEvent(EventType.LOG, "[HALLAZGO] " + _hall)
+                except Exception:
+                    pass
+                # LECTURAS EN PARALELO (2026-11-16, MEDIDO: el modelo pedia 2 read_file a la vez, SovNode
+                # ejecutaba solo la primera y la otra costaba una pasada extra de ~$0.016): las
+                # herramientas de SOLO LECTURA que el modelo pidio en la misma respuesta se ejecutan
+                # aqui, en esta misma pasada, y sus resultados se suman al de la primera.
+                _extras = list(getattr(self, "_claude_extra_tool_calls", []) or [])
+                self._claude_extra_tool_calls = []
+                # 2-dic (bug real, visto por el usuario: "una pagina con funciones en 3 archivos" dejo SOLO index.html):
+                # el carril de proyecto devuelve el 1er write_file y guarda los demas archivos aqui, pero este bloque
+                # solo ejecutaba lecturas/ediciones extra y DESCARTABA las escrituras -> estilos.css y script.js nunca
+                # se escribian (y el resumen decia que si). Ahora las escrituras extra de la misma respuesta tambien se aplican.
+                if (
+                    _extras and tool_name in ("read_file", "list_dir", "edit_file", "write_file")
+                    and os.environ.get("SOVNODE_PARALLEL_READS", "1") != "0"
+                ):
+                    _n_extra = 0
+                    for _ex in _extras[:(12 if tool_name == "write_file" else 3)]:
+                        try:
+                            _exn = self.normalize_tool_call(_ex)
+                        except Exception:
+                            _exn = None
+                        _okset = ("edit_file",) if tool_name == "edit_file" else ("write_file",) if tool_name == "write_file" else ("read_file", "list_dir")
+                        if not _exn or _exn.get("tool") not in _okset:
+                            continue
+                        yield PipelineEvent(
+                            EventType.TOOL_CALL_START, _exn,
+                            meta={"name": _exn["tool"], "pass": tool_pass, "max_passes": self.MAX_AUTONOMOUS_TOOL_PASSES},
+                        )
+                        with self._profile_stage("tools", tool=_exn["tool"]):
+                            _exr = self.execute_tool_from_call(_exn, lang=effective_lang, log_cb=log_cb)
+                        yield PipelineEvent(
+                            EventType.TOOL_CALL_RESULT, _exr, meta={"name": _exn["tool"], "pass": tool_pass},
+                        )
+                        tool_result = (
+                            f"{tool_result}\n\n[Herramienta ejecutada: {_exn['tool']}"
+                            f"({json.dumps(_exn.get('parameters', {}), ensure_ascii=False)})]\n{_exr}"
+                        )
+                        _n_extra += 1
+                    if _n_extra:
+                        self._wal_phase(turn_id, "parallel_reads", extra=_n_extra, pass_number=tool_pass)
+                        yield PipelineEvent(
+                            EventType.LOG,
+                            (f"[MEDIDA] {_n_extra} archivo(s) adicional(es) escrito(s) en la misma pasada "
+                             "(el proyecto tenia varios archivos)." if tool_name == "write_file" else
+                             f"[MEDIDA] {_n_extra} lectura(s) adicional(es) ejecutada(s) en la misma pasada "
+                             "(el modelo las pidio juntas; se evita una llamada extra)."),
+                        )
+
+                if tool_name == "edit_file" and os.environ.get("SOVNODE_RENAME_CHECK", "1") != "0":
+                    try:
+                        _rn_note = self._rename_leftover_note()
+                    except Exception as _rne:
+                        logger.warning("[RenameCheck] fallo interno (se ignora): %r", _rne)
+                        _rn_note = ""
+                    if _rn_note:
+                        tool_result = f"{tool_result}\n\n{_rn_note}"
+                        yield PipelineEvent(EventType.LOG, "[REVISION] nombre viejo todavia en uso tras la edicion: " + _rn_note[:240])
 
                 if (
                     tool_name in ("write_file", "edit_file")
@@ -5400,6 +6295,8 @@ class Orchestrator:
                     # archivo que el modelo ya vio en este mismo turno.
                     if _rf_path:
                         _paths_read_this_turn.add(_rf_path)
+                        if str(_rf_path).lower().endswith(".py"):
+                            self._local_last_target = str(_rf_path).replace("\\", "/")
                     if not _modify_target_current_content:
                         _rf_content = self._read_workspace_file(_rf_path) or ""
                         if _rf_path and _rf_content:
@@ -5478,9 +6375,11 @@ class Orchestrator:
                 # más llamadas a herramientas en absoluto" una vez que hubo un
                 # cambio real, con el mismo trade-off ya asumido.
                 is_last_allowed_pass = (
-                    tool_pass >= self.MAX_AUTONOMOUS_TOOL_PASSES
+                    _eff_tool_pass >= _max_auto_passes
+                    or tool_pass >= _max_total_passes
+                    or _spent_now >= self.TURN_COST_CAP_USD
                     or is_internal_toolguard_notice
-                    or bool(_last_file_op_confirmation)
+                    or (bool(_last_file_op_confirmation) and not _multi_target_request)
                 )
                 # BLINDAJE (2026-09-19, patch_orchestrator100 -- bug real,
                 # MEDIDO en vivo por el usuario: turno "añade cosas al
@@ -5508,6 +6407,19 @@ class Orchestrator:
                 # -- el pedido explícito del usuario dentro del turno
                 # pesa más que la brevedad por default. Sin ese pedido
                 # explícito, comportamiento IDÉNTICO al de antes.
+                if is_last_allowed_pass and not _turn_cost_flags["capped"]:
+                    _why = (
+                        f"tope de costo del turno (${_spent_now:.3f} >= ${self.TURN_COST_CAP_USD:.2f})"
+                        if _spent_now >= self.TURN_COST_CAP_USD else
+                        f"se agotaron las pasadas (pasada {tool_pass}, de accion {_eff_tool_pass})"
+                    )
+                    if wants_file_tools and is_file_write and not _last_file_op_confirmation:
+                        _turn_cost_flags["capped"] = True
+                        yield PipelineEvent(
+                            EventType.LOG,
+                            f"[ALARMA] Pasada final forzada ({_why}) y NO se aplico ninguna edicion al archivo: "
+                            "el turno se cierra sin haber modificado nada, aunque el pie diga 'sin problemas'.",
+                        )
                 _wants_explicit_explanation = bool(
                     self._EXPLICIT_EXPLANATION_REQUEST_RE.search(user_input or "")
                 )
@@ -5515,7 +6427,7 @@ class Orchestrator:
                     _zero_chatter = (
                         "El usuario pidió explícitamente, en este mismo turno, que "
                         "expliques qué hiciste/añadiste/cambiaste -- NO te limites a una "
-                        "confirmación breve de 1-2 frases acá: contale con el detalle "
+                        "confirmación breve de 1-2 frases acá: cuéntale con el detalle "
                         "real qué se modificó y por qué (sin volver a pegar el código "
                         "completo del archivo, eso no es una explicación). Si hubo un "
                         "error o hay algo importante que explicar, explicalo con el "
@@ -5531,12 +6443,19 @@ class Orchestrator:
                         "próximo mensaje). Si hubo un error o hay algo importante que explicar, "
                         "explicalo con el detalle que haga falta."
                     )
+                # SOVNODE_LEAN_BASE=1: mientras haya una edicion pendiente y no sea la ultima pasada, el modelo
+                # debe llamar a una herramienta, no dar la respuesta final: la regla de brevedad se queda para la ultima.
+                _zc_pass = _zero_chatter
+                if (os.environ.get("SOVNODE_LEAN_BASE", "1") == "1" and not is_last_allowed_pass
+                        and wants_file_tools and is_file_write and not _last_file_op_confirmation
+                        and not _wants_explicit_explanation):
+                    _zc_pass = ""
                 closing_instruction = (
                     "Redacta únicamente una explicación en lenguaje natural. "
                     "Prohibido generar más JSON. " + _zero_chatter
                     if is_last_allowed_pass else
-                    "Si con este resultado ya podés responder al usuario, redactá la explicación "
-                    "final en lenguaje natural (prohibido JSON). " + _zero_chatter + " Si TODAVÍA "
+                    "Si con este resultado ya puedes responder al usuario, redacta la explicación "
+                    "final en lenguaje natural (prohibido JSON). " + _zc_pass + " Si TODAVÍA "
                     "necesitás otra herramienta para completar la petición, generá ÚNICAMENTE el "
                     "bloque JSON de esa llamada, sin texto alrededor."
                 )
@@ -5577,11 +6496,75 @@ class Orchestrator:
                 # `closing_instruction` (JSON-only / no-JSON del bloque base) --
                 # solo cierra el hueco de "prosa que actúa como si fuera la
                 # respuesta" para pedidos de archivo sin resolver todavía.
+                _accion_lean_done = False
+                if (
+                    os.environ.get("SOVNODE_LEAN_BASE", "1") == "1"
+                    and wants_file_tools
+                    and is_file_write
+                    and not is_last_allowed_pass
+                    and not _last_file_op_confirmation
+                ):
+                    try:
+                        _read_done = bool(
+                            tool_name in ("read_file", "edit_file", "write_file")
+                            or any(str(e).startswith("[Herramienta ejecutada: read_file(") for e in _tool_history_entries)
+                        )
+                    except Exception:
+                        _read_done = True
+                    _en_l = (effective_lang == "English")
+                    if _read_done:
+                        closing_instruction = closing_instruction + (
+                            "\n\n[FILE ACTION REQUIRED] Apply the change with a real edit_file call (write_file only for a "
+                            "genuinely new file); pasting or describing the code does not count. If the request is broad, pick ONE "
+                            "concrete, minimal improvement." if _en_l else
+                            "\n\n[ACCIÓN REQUERIDA] Aplica el cambio con una llamada real a edit_file (write_file solo para un "
+                            "archivo nuevo); pegar o describir el código no cuenta. Si el pedido es amplio, elige UNA mejora "
+                            "concreta y mínima."
+                        )
+                    else:
+                        closing_instruction = closing_instruction + (
+                            "\n\n[FILE ACTION REQUIRED] This request needs a real file change: read the relevant file, then "
+                            "apply it with edit_file." if _en_l else
+                            "\n\n[ACCIÓN REQUERIDA] Este pedido necesita un cambio real en un archivo: lee el archivo relevante "
+                            "y luego aplícalo con edit_file."
+                        )
+                    _accion_lean_done = True
+                # EXPERIMENTO (copia, 27 nov): cuando el mensaje del usuario trae la salida de TESTS que fallan (unittest/pytest),
+                # el modelo hacia parches de 1-2 ediciones y no rehacia el razonamiento: en el benchmark de 34 ejercicios el 2do
+                # intento corregia 9 de 23 fallos (39%) contra 14 de 19 (74%) de la llamada directa, que reescribe el archivo.
+                # Aqui se quita la consigna "UNA mejora minima" y se pide re-derivar y reescribir lo que falla.
+                # SOVNODE_RETRY_REWRITE=0 lo desactiva (para comparar A/B).
+                try:
+                    _ui_r = str(user_input or "")
+                    if (
+                        os.environ.get("SOVNODE_RETRY_REWRITE", "1") != "0"
+                        and wants_file_tools
+                        and is_file_write
+                        and (re.search(r"\bRan \d+ tests?\b", _ui_r) and re.search(r"\bFAILED\b|\bFAIL:|\bERROR:", _ui_r)
+                             or re.search(r"\b\d+ failed\b", _ui_r))
+                    ):
+                        closing_instruction = closing_instruction.replace(
+                            " If the request is broad, pick ONE concrete, minimal improvement.", ""
+                        ).replace(" Si el pedido es amplio, elige UNA mejora concreta y mínima.", "")
+                        closing_instruction = closing_instruction + (
+                            "\n\n[TEST FAILURES] The failing tests in the user's message are correct. Do NOT make small patches or guess: "
+                            "re-read the original requirements and each failing assertion, work out what the code must do, and REWRITE "
+                            "the whole function or class that fails (one write_file, or one edit_file whose new_str is the complete "
+                            "corrected function) so that every test passes."
+                            if effective_lang == "English" else
+                            "\n\n[TESTS FALLANDO] Los tests que fallan en el mensaje del usuario son correctos. NO hagas parches chicos ni "
+                            "adivines: relee los requisitos originales y cada asercion que falla, deduce que debe hacer el codigo y REESCRIBE "
+                            "la funcion o clase completa que falla (un write_file, o un edit_file cuyo new_str sea la funcion completa "
+                            "corregida) para que pasen todos los tests."
+                        )
+                except Exception:
+                    pass
                 if (
                     wants_file_tools
                     and is_file_write
                     and not is_last_allowed_pass
                     and not _last_file_op_confirmation
+                    and not _accion_lean_done
                 ):
                     closing_instruction = closing_instruction + (
                         "\n\n"
@@ -5601,12 +6584,12 @@ class Orchestrator:
                         "[ACCIÓN DE ARCHIVO REQUERIDA] Este pedido necesita un cambio "
                         "REAL en el archivo, no una descripción. Pegar, citar o repetir "
                         "el código del archivo en tu explicación en lenguaje natural -- "
-                        "aunque vos lo consideres 'mejorado' -- NO cuenta como cumplir "
+                        "aunque tú lo consideres 'mejorado' -- NO cuenta como cumplir "
                         "este pedido y NO es una respuesta válida acá. Tenés que llamar "
                         "a edit_file (o a write_file solo si de verdad hace falta un "
                         "archivo nuevo/de reemplazo) con el cambio real ya aplicado. Si "
                         "el pedido es amplio o no dice exactamente qué mejorar, elegí "
-                        "VOS UNA mejora concreta y mínima y hacé SOLO ese cambio con la "
+                        "VOS UNA mejora concreta y mínima y haz SOLO ese cambio con la "
                         "llamada a la herramienta -- nunca respondas devolviendo el "
                         "archivo sin tocar."
                     )
@@ -5656,7 +6639,7 @@ class Orchestrator:
                     and is_file_write
                     and mod_is_modify
                     and not is_last_allowed_pass
-                    and (tool_pass + 1) >= self.MAX_AUTONOMOUS_TOOL_PASSES
+                    and (_eff_tool_pass + 1) >= self.MAX_AUTONOMOUS_TOOL_PASSES
                     and not _last_file_op_confirmation
                 )
                 if _is_penultimate_unresolved_modify_pass:
@@ -5693,12 +6676,37 @@ class Orchestrator:
                         "nada de lo que revisaste hasta ahora encontró un "
                         "error concreto (por ejemplo, un chequeo de sintaxis "
                         "que pasa solo prueba que el archivo compila, no que "
-                        "se comporte bien), revisá el código que ya leíste y "
-                        "corregí el bug real más probable que puedas "
+                        "se comporte bien), revisa el código que ya leíste y "
+                        "corrige el bug real más probable que puedas "
                         "identificar -- no concluyas \"sin errores\" a partir "
                         "de un chequeo que nunca podía detectar un bug de "
                         "lógica o de runtime."
                     )
+                try:
+                    import local_edit as _LE2
+                    if (
+                        os.environ.get("SOVNODE_EDIT_NUDGE", "1") != "0"
+                        and _readonly_passes >= 2
+                        and not _last_file_op_confirmation
+                        and not is_last_allowed_pass
+                        and not _is_penultimate_unresolved_modify_pass
+                        and _LE2.is_edit_request(user_input)
+                    ):
+                        closing_instruction = closing_instruction + (
+                            "\n\n[YOU HAVE READ ENOUGH] You have done "
+                            f"{_readonly_passes} read-only passes and changed nothing. Do NOT ask for more reads: your "
+                            "next tool call MUST be edit_file applying the concrete change the user asked for, using what "
+                            "you already read (if a detail is missing, make your best reasonable assumption and mention "
+                            "it). If the request needs a new graphic, draw it with pygame primitives."
+                            if effective_lang == "English" else
+                            "\n\n[YA LEISTE SUFICIENTE] Llevas "
+                            f"{_readonly_passes} pasadas de solo lectura sin cambiar nada. NO pidas mas lecturas: tu proxima "
+                            "llamada A HERRAMIENTA TIENE que ser edit_file aplicando el cambio concreto que pidio el usuario, "
+                            "con lo que ya leiste (si falta un dato, haz tu mejor suposicion razonable y mencionalo). Si el "
+                            "pedido necesita un grafico nuevo, dibujalo con primitivas de pygame."
+                        )
+                except Exception:
+                    pass
                 # BLINDAJE (2026-09-18, patch_orchestrator57 -- pedido explícito
                 # del usuario: "el feedback del error real" como paso 1 del plan
                 # acordado tras diagnosticar un `edit_file` que falló 2 veces
@@ -5768,11 +6776,11 @@ class Orchestrator:
                             f"{_write_error_text}\n"
                             "No regeneres desde cero ni repitas el mismo contenido roto. "
                             "Leé el error con atención (número de línea y mensaje, si los "
-                            "hay) y hacé una corrección MÍNIMA y puntual para ese problema "
+                            "hay) y haz una corrección MÍNIMA y puntual para ese problema "
                             "específico: con edit_file, dejá 'old_str' como el fragmento "
                             "exacto más chico posible alrededor de lo roto y 'new_str' "
                             "como ese mismo fragmento ya corregido; con write_file, "
-                            "corregí solo la parte con el problema y dejá el resto del "
+                            "corrige solo la parte con el problema y dejá el resto del "
                             "archivo exactamente igual. Si el error dice que 'old_str' no "
                             "se encontró o coincide más de una vez, llamá a read_file "
                             "primero en vez de adivinar de nuevo."
@@ -5807,7 +6815,20 @@ class Orchestrator:
                 # última pasada permitida no hay más llamadas a herramientas
                 # que recortar, y si `write_file` sigue disponible (archivo
                 # nuevo) el objetivo de "diff chico" no aplica.
-                if wants_file_tools and _suppress_write_file_for_turn and not is_last_allowed_pass:
+                # Con SOVNODE_LEAN_BASE=1 el bloque [PRESUPUESTO DE SALIDA] solo se agrega cuando una edicion es inminente:
+                # ya se leyo un archivo (esta u otra pasada) o el contenido del archivo ya va en el prompt. Tras un
+                # list_dir / busqueda el modelo aun no puede editar y el bloque (~1 000 caracteres) solo cuesta tokens.
+                _edit_imminent = True
+                if os.environ.get("SOVNODE_LEAN_BASE", "1") == "1":
+                    try:
+                        _edit_imminent = bool(
+                            tool_name in ("read_file", "edit_file", "write_file")
+                            or any(str(e).startswith("[Herramienta ejecutada: read_file(") for e in _tool_history_entries)
+                            or locals().get("_modify_target_current_content")
+                        )
+                    except Exception:
+                        _edit_imminent = True
+                if wants_file_tools and _suppress_write_file_for_turn and not is_last_allowed_pass and _edit_imminent:
                     _retry_edit_ceiling = self._effective_codegen_num_predict(
                         _modify_target_current_content, for_edit_file=True,
                     )
@@ -5827,7 +6848,7 @@ class Orchestrator:
                         f"[PRESUPUESTO DE SALIDA] Tu próxima llamada a edit_file, si "
                         f"hay una, tiene un límite de ~{_retry_edit_ceiling} tokens, "
                         f"pero APUNTÁ al diff MÁS CHICO posible -- alrededor de "
-                        f"~{_retry_edit_soft_target} tokens o menos. Usá un par "
+                        f"~{_retry_edit_soft_target} tokens o menos. Usa un par "
                         "old_str/new_str quirúrgico (o un par chico por lugar, en "
                         "'edits', si son varios cambios sin relación) con solo el "
                         "contexto necesario para que old_str sea único. Nunca repitas "
@@ -5881,7 +6902,7 @@ class Orchestrator:
                         "MISMO turno. write_file YA NO ESTÁ DISPONIBLE por el resto de "
                         "este turno (patch_orchestrator79: volver a llamarlo va a fallar) "
                         "-- para cualquier cambio más sobre ESE archivo puntual (agregarle "
-                        "algo, corregirlo, ampliarlo), usá edit_file: solo paga la parte "
+                        "algo, corregirlo, ampliarlo), usa edit_file: solo paga la parte "
                         "que cambia, en vez de reenviar el archivo entero. Si ya estás "
                         "conforme con el archivo tal cual quedó, simplemente explicá en "
                         "texto plano qué hiciste -- no vuelvas a intentar write_file."
@@ -5916,8 +6937,16 @@ class Orchestrator:
                 # se acaba de ejecutar, antes de su resultado, así cada
                 # pasada ve explícitamente "esto vino de leer ESTA ruta
                 # exacta" en vez de tener que inferirlo o recordárselo.
+                _echo_src = tool_call.get("parameters", {})
+                try:   # 1-dic: el cierre reenviaba la pagina CON el kit (58k tokens, $0.007 = 70% del turno); el modelo solo necesita SU parte
+                    if (isinstance(_echo_src, dict) and "SNKIT v1" in str(_echo_src.get("content", ""))
+                            and os.environ.get("SOVNODE_CIERRE_SIN_KIT", "1") != "0"):
+                        import project_lane as _PLk
+                        _echo_src = dict(_echo_src, content=_PLk.quitar_kit(str(_echo_src.get("content", ""))) + "\n[kit de SovNode omitido aqui: ya esta dentro del archivo]")
+                except Exception:
+                    _echo_src = tool_call.get("parameters", {})
                 _tool_params_echo = json.dumps(
-                    tool_call.get("parameters", {}), ensure_ascii=False,
+                    _echo_src, ensure_ascii=False,
                 )
                 # BLINDAJE (2026-09-17, patch_orchestrator47 -- ver el BLINDAJE
                 # de arriba sobre "read_file -> list_dir -> read_file de
@@ -5939,14 +6968,125 @@ class Orchestrator:
                 # última -- en la pasada 1 esto da BYTE A BYTE el mismo `followup`
                 # que antes (cero cambio de comportamiento para el caso de 1 sola
                 # pasada, que es la mayoría), y recién difiere a partir de la 2da.
+                # REVISION AUTOMATICA post-edicion (2026-11-16): analisis local, costo en nube $0.
+                _post_edit_clean = False
+                _pp = ""
+                try:
+                    if (
+                        tool_name in ("edit_file", "write_file")
+                        and re.search(r"exitosamente|successfully", str(tool_result), re.I)
+                        and os.environ.get("SOVNODE_POST_EDIT_CHECK", "1") != "0"
+                    ):
+                        try:
+                            from tools.post_edit_check import check_file as _pec
+                        except ImportError:
+                            from post_edit_check import check_file as _pec
+                        _pp = (tool_call.get("parameters", {}) or {}).get("path", "")
+                        _rep = _pec(_pp, roots=[os.getcwd(), os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))])
+                        if _rep:
+                            tool_result = f"{tool_result}\n\n{_rep}"
+                            yield PipelineEvent(EventType.LOG, "[REVISION] " + _rep.replace("\n", " | "))
+                        else:
+                            yield PipelineEvent(EventType.LOG, "[REVISION] post-edicion limpia (sintaxis y nombres OK)")
+                            _post_edit_clean = True
+                except Exception as _pe:
+                    yield PipelineEvent(EventType.LOG, f"[REVISION] no se pudo ejecutar: {_pe}")
                 _tool_history_entries.append(
                     f"[Herramienta ejecutada: {tool_name}({_tool_params_echo})]\n"
                     f"{tool_result}"
                 )
+                # MEDIDO (2026-11-16, consola [MEDIDA]): tras una edicion exitosa, la
+                # pasada de cierre reenviaba las lecturas completas del archivo (~8-11k
+                # tokens de entrada) solo para redactar un resumen de 5 lineas, y eso
+                # se pagaba dos veces cuando el cierre se cortaba. Si la ultima
+                # herramienta fue una escritura/edicion exitosa, las lecturas
+                # anteriores se reemplazan por un recordatorio corto.
+                _hist_for_followup = _tool_history_entries
+                try:
+                    if (
+                        tool_name in ("edit_file", "write_file")
+                        and len(_tool_history_entries) > 1
+                        and re.search(r"exitosamente|successfully", str(tool_result), re.I)
+                        and os.environ.get("SOVNODE_COMPACT_CLOSING", "1") != "0"
+                    ):
+                        _before = sum(len(e) for e in _tool_history_entries)
+                        _hist_for_followup = [
+                            (e.split("\n", 1)[0]
+                             + "\n[contenido del archivo omitido aqui: ya fue leido y modificado en este turno]")
+                            if e.startswith("[Herramienta ejecutada: read_file(") else e
+                            for e in _tool_history_entries[:-1]
+                        ] + [_tool_history_entries[-1]]
+                        _after = sum(len(e) for e in _hist_for_followup)
+                        if _after < _before:
+                            yield PipelineEvent(
+                                EventType.LOG,
+                                f"[MEDIDA] Contexto del cierre compactado: {_before} -> {_after} caracteres "
+                                "(lecturas previas del archivo omitidas)",
+                            )
+                except Exception:
+                    _hist_for_followup = _tool_history_entries
+                # EXPERIMENTO (copia, 2026-11-27): si el mismo read_file (mismos parametros) aparece varias veces en el
+                # historial del turno, solo la ultima copia viaja completa; las anteriores quedan como puntero corto.
+                # Medido en logs: 90% de la entrada sin cache va en llamadas de seguimiento dentro del turno.
+                # SOVNODE_DEDUP_READS=0 lo desactiva (para comparar A/B).
+                try:
+                    if os.environ.get("SOVNODE_DEDUP_READS", "1") != "0" and len(_hist_for_followup) > 1:
+                        _rd_last = {}
+                        for _i, _e in enumerate(_hist_for_followup):
+                            if _e.startswith("[Herramienta ejecutada: read_file("):
+                                _rd_last[_e.split("\n", 1)[0]] = _i
+                        _rd_new = []
+                        for _i, _e in enumerate(_hist_for_followup):
+                            _h = _e.split("\n", 1)[0]
+                            if (_e.startswith("[Herramienta ejecutada: read_file(")
+                                    and _rd_last.get(_h) != _i and len(_e) > len(_h) + 120):
+                                _e = _h + "\n[lectura repetida: el contenido mas reciente de este mismo archivo aparece mas abajo]"
+                            _rd_new.append(_e)
+                        _rd_b = sum(len(e) for e in _hist_for_followup)
+                        _rd_a = sum(len(e) for e in _rd_new)
+                        if _rd_a < _rd_b:
+                            yield PipelineEvent(
+                                EventType.LOG,
+                                f"[MEDIDA] Lecturas repetidas colapsadas: {_rd_b} -> {_rd_a} caracteres",
+                            )
+                            _hist_for_followup = _rd_new
+                except Exception:
+                    pass
+                # EXPERIMENTO (copia): recorte de resultados viejos de herramientas + presupuesto del contexto de seguimiento.
+                # SOVNODE_TRIM_OLD_TOOLS=0 lo desactiva. Ajustes: SOVNODE_TRIM_CHARS (1500), SOVNODE_FOLLOWUP_BUDGET (24000).
+                try:
+                    if os.environ.get("SOVNODE_TRIM_OLD_TOOLS", "1") != "0" and len(_hist_for_followup) > 1:
+                        _sh_new, _sh_b, _sh_a = _shrink_followup_history(
+                            _hist_for_followup,
+                            trim_chars=int(os.environ.get("SOVNODE_TRIM_CHARS", "1500")),
+                            budget_chars=int(os.environ.get("SOVNODE_FOLLOWUP_BUDGET", "24000")),
+                        )
+                        if _sh_a < _sh_b:
+                            yield PipelineEvent(
+                                EventType.LOG,
+                                f"[MEDIDA] Resultados viejos de herramientas recortados: {_sh_b} -> {_sh_a} caracteres",
+                            )
+                            _hist_for_followup = _sh_new
+                except Exception:
+                    pass
+                # MEDIDO (2026-11-19, turno "si"): tras leer el archivo, el cierre solo veia "Petición original: si" y
+                # respondia "no tengo una acción pendiente" (olvidaba lo que el mismo modelo acababa de proponer).
+                # Si el mensaje es corto/referencial, se le recuerda la conversacion reciente.
+                _prior_ctx = ""
+                try:
+                    if len(str(user_input).split()) <= 8 and os.environ.get("SOVNODE_FOLLOWUP_CONTEXT", "1") != "0":
+                        _rt = [str(x) for x in (locals().get("recent_turns") or [])][-2:]
+                        _rt = [x[-900:] for x in _rt if x.strip()]
+                        if _rt:
+                            _prior_ctx = ("Conversación reciente (el mensaje del usuario se refiere a esto):\n"
+                                          + "\n".join(_rt) + "\n\n")
+                except Exception:
+                    _prior_ctx = ""
                 followup = (
-                    f"Petición original: {user_input}\n\n"
-                    + "\n\n".join(_tool_history_entries)
-                    + f"{followup_context}\n{closing_instruction}"
+                    _prior_ctx
+                    + f"Petición original: {user_input}\n\n"
+                    + "\n\n".join(_hist_for_followup)
+                    + f"{followup_context}\n{_tutear(closing_instruction)}"
                 )
                 # BLINDAJE (medido, video 2026-09-03: prefill de ToolCall-P2
                 # = 2247tok/20.42s vs ToolCall-P3 = 2259tok/1.71s — 12x más
@@ -6006,7 +7146,168 @@ class Orchestrator:
                     if _wants_explicit_explanation else
                     self.FOLLOWUP_DECISION_NUM_PREDICT
                 )
-                explanation_or_next, _toolcall_eval_count, _toolcall_done_reason = self._call_llm_raw(
+                # 26 nov (sesion real con Opus 5.5): el razonamiento de Opus no se puede apagar y se cuenta DENTRO del tope; el
+                # cierre con tope 450 gasto 268 tokens pensando, quedaron 182 para escribir, se corto y hubo que repetir
+                # la llamada ($0.018 + $0.027 de $0.136 el turno); la version completa escribio ~760 tokens + ~140 de razonamiento, asi
+                # que el margen es 1200. Es un TOPE, no un gasto: solo se paga lo que se usa.
+                # SOVNODE_OPUS_CLOSING_FLOOR=0 lo desactiva.
+                try:
+                    if "opus" in str(active_model or "").lower() and os.environ.get("SOVNODE_OPUS_CLOSING_FLOOR", "1200") != "0":
+                        _followup_base_num_predict = max(_followup_base_num_predict, int(os.environ.get("SOVNODE_OPUS_CLOSING_FLOOR", "1200")))
+                except Exception:
+                    pass
+                # MEDIDO (benchmark 2026-11-16, traza): tras un edit_file exitoso y con
+                # revision local limpia, la llamada de cierre (~$0.0066, ~25% del turno)
+                # solo escribia "se agrego X...". Si el usuario NO pidio explicacion, se
+                # confirma localmente sin pagar esa llamada. SOVNODE_SKIP_CLOSING=0 la restaura.
+                _canned_closing = None
+                try:
+                    if (
+                        tool_name == "edit_file"
+                        and _post_edit_clean
+                        and not _multi_target_request
+                        and re.search(r"exitosamente|successfully", str(tool_result), re.I)
+                        and not locals().get("_wants_explicit_explanation", True)
+                        and os.environ.get("SOVNODE_SKIP_CLOSING", "0") == "1"
+                    ):
+                        _canned_closing = (
+                            f"Done: I applied the change to `{_pp}`." if effective_lang == "English"
+                            else f"Listo: apliqué el cambio en `{_pp}`."
+                        )
+                        # BUG REAL (17 nov 2026): el cierre local no decía QUÉ cambió, y
+                        # como solo este texto queda en el historial, en el turno
+                        # siguiente ("¿qué cambiaste?") el modelo respondía que no había
+                        # cambiado nada. Ahora se agrega el diff real de las ediciones
+                        # (sin llamada extra al modelo).
+                        _diff_txt = self._describe_edits_for_closing(
+                            (tool_call.get("parameters", {}) or {}) if isinstance(tool_call, dict) else {},
+                        )
+                        if _diff_txt:
+                            # Sin caja de diff (pedido del usuario): solo un resumen en
+                            # palabras con las líneas agregadas/quitadas.
+                            _add = _diff_txt.count("\n+ ")
+                            _rem = _diff_txt.count("\n- ")
+                            _canned_closing = _canned_closing.rstrip(".") + (
+                                f" ({_add} lines added, {_rem} removed)." if effective_lang == "English"
+                                else f" ({_add} líneas agregadas, {_rem} quitadas)."
+                            )
+                        yield PipelineEvent(
+                            EventType.LOG,
+                            "[MEDIDA] Cierre local: edicion exitosa y revision limpia -- se omite la llamada de confirmacion.",
+                        )
+                except Exception:
+                    _canned_closing = None
+                self._explain_hechos = None
+                # PALANCA "explicar mientras edita" (18 nov 2026): si el modelo ya
+                # escribió en palabras qué cambiaba, en la MISMA respuesta que pidió
+                # la edición, se usa ese texto como respuesta final y se ahorra la
+                # llamada de cierre. SOVNODE_INLINE_EXPLAIN=0 la desactiva.
+                try:
+                    if (
+                        _canned_closing is None
+                        and (not _multi_target_request or getattr(self, "_lane_multi_turn", None) == turn_id)   # multi-archivo: solo si el carril ya aplico TODO en esta pasada
+                        and tool_name in ("edit_file", "write_file")
+                        and _post_edit_clean
+                        and re.search(r"exitosamente|successfully", str(tool_result), re.I)
+                        and os.environ.get("SOVNODE_INLINE_EXPLAIN", "1") != "0"
+                        and not self._local_profile_active()
+                    ):
+                        _pre = re.sub(r"```.*?```", "", str(raw_response or ""), flags=re.S)
+                        _pre = re.sub(r"\{\s*\"tool\".*", "", _pre, flags=re.S).strip()
+                        if len(_pre) >= 60 and "[ERROR]" not in _pre and "<thought" not in _pre:
+                            _canned_closing = _pre
+                            self._edit_facts_multi = bool(_multi_target_request)
+                            _hechos = self._edit_facts(
+                                tool_name, (tool_call.get("parameters", {}) or {}) if isinstance(tool_call, dict) else {},
+                                _pre, effective_lang,
+                            )
+                            if _hechos:
+                                _expl = self._drop_plan_sentences(_pre)
+                                if len(_expl) < 40:
+                                    _expl = "Listo." if effective_lang != "English" else "Done."
+                                _canned_closing = _expl.rstrip() + "\n\n" + _hechos
+                                yield PipelineEvent(EventType.LOG, "[HECHOS] " + _hechos.replace("\n", " | ")[:300])
+                                # Funcion nueva que nadie llama (caso real: draw_mushroom): en vez de cerrar, se le
+                                # devuelve el aviso al modelo para que la conecte EN ESTE MISMO turno (1 vez por turno).
+                                _sin_uso = re.findall(r"`(\w+)` (?:se define pero no se usa|is defined but never used)", _hechos)
+                                if _sin_uso and getattr(self, "_unused_fix_turn", None) != turn_id:
+                                    self._unused_fix_turn = turn_id
+                                    _canned_closing = None
+                                    followup += (
+                                        "\n\n[REVISOR AUTOMATICO] La edicion agrego %s, pero NO se llama en ningun sitio del archivo, "
+                                        "asi que no tiene ningun efecto. Si el pedido necesita que funcione (por ejemplo que se vea en "
+                                        "pantalla), llama ahora a edit_file para conectarla donde corresponde (lee antes ese bloque si no "
+                                        "lo tienes). No digas que esta hecho hasta que este conectado." % ", ".join("`%s`" % x for x in _sin_uso)
+                                    )
+                                    yield PipelineEvent(EventType.LOG, "[REVISION] funcion nueva sin usar (%s): se pide conectarla en este turno" % ", ".join(_sin_uso))
+                                # Juego pygame que no funciona al EJECUTARLO (reaparicion en bucle, teletransporte): no se cierra el turno
+                                if _canned_closing is not None:
+                                    _rt_n = self._runtime_fix_n[1] if getattr(self, "_runtime_fix_n", (None, 0))[0] == turn_id else 0
+                                    if _rt_n < 2:
+                                        _rt_note = self._runtime_health_note(
+                                            str(((tool_call.get("parameters", {}) or {}) if isinstance(tool_call, dict) else {}).get("path", "") or ""),
+                                            effective_lang)
+                                        if _rt_note:
+                                            self._runtime_fix_n = (turn_id, _rt_n + 1)
+                                            _canned_closing = None
+                                            followup += _rt_note
+                                            # esta pasada se marco "ultima" porque ya hubo una edicion con exito (sin herramientas):
+                                            # se reabre para que la correccion que pide el revisor SI se ejecute (max 2 por turno)
+                                            is_last_allowed_pass = False
+                                            yield PipelineEvent(EventType.LOG, "[REVISION] el juego no funciona al ejecutarlo: se pide corregir la causa en este turno")
+                            # Presupuesto ALTO (4 u 8): el usuario pago por una respuesta completa -> se mantiene la llamada
+                            # de cierre para que explique los cambios en palabras (con Haiku ~$0.0003). Bajo/medio: no.
+                            if (
+                                _canned_closing is not None and _hechos
+                                and int(getattr(self, "cloud_output_budget_cents", 1) or 1) >= 4
+                                and os.environ.get("SOVNODE_EXPLAIN_HIGH", "1") != "0"
+                            ):
+                                self._explain_hechos = _hechos
+                                _canned_closing = None
+                                if effective_lang == "English":
+                                    followup += (
+                                        "\n\n[EXPLANATION] Now write 3 to 5 plain sentences telling what you changed in the program and what "
+                                        "someone running it will notice (how it looks or behaves differently). No code, no function or tool "
+                                        "names, no future-tense plans ('I will...'), no mention of failed attempts or earlier edits, and do "
+                                        "not repeat this instruction. Verified facts about the edit (use them, do not invent others): " + _hechos
+                                    )
+                                else:
+                                    followup += (
+                                        "\n\n[EXPLICACION] Redacta ahora, en español sencillo, de 3 a 5 frases que cuenten qué cambiaste en el "
+                                        "programa y qué va a notar quien lo ejecute (cómo se ve o cómo se comporta distinto). Sin código ni "
+                                        "nombres de funciones o herramientas, sin frases en futuro ('voy a…'), sin hablar de intentos o "
+                                        "ediciones que fallaron y sin repetir esta instrucción. Hechos verificados de la edición (úsalos, no "
+                                        "inventes otros): " + _hechos
+                                    )
+                                yield PipelineEvent(EventType.LOG, "[MEDIDA] Presupuesto alto: se hace la llamada de cierre para explicar los cambios en palabras.")
+                            else:
+                                yield PipelineEvent(
+                                    EventType.LOG,
+                                    "[MEDIDA] Explicacion escrita junto con la edicion -- se omite la llamada de cierre.",
+                                )
+                except Exception:
+                    pass
+                try:
+                    if (
+                        _canned_closing is None
+                        and tool_name == "edit_file"
+                        and getattr(self, "_typo_closing", None)
+                        and re.search(r"exitosamente|successfully", str(tool_result), re.I)
+                        # si la revision automatica encontro un problema (p.ej. un nombre que ya no existe), NO se cierra con
+                        # el resumen feliz armado de antemano: el modelo ve el aviso y lo corrige o lo reconoce
+                        and (_post_edit_clean or os.environ.get("SOVNODE_POST_EDIT_CHECK", "1") == "0")
+                    ):
+                        _canned_closing = self._typo_closing
+                        self._typo_closing = None
+                        self._local_last_request = None      # ya se aplico: un "hazlo" posterior no debe repetirlo
+                        yield PipelineEvent(
+                            EventType.LOG,
+                            "[TIPOGRAFO] cierre armado por Python con el cambio real -- se omite la llamada de cierre.",
+                        )
+                except Exception:
+                    pass
+                explanation_or_next, _toolcall_eval_count, _toolcall_done_reason = self._closing_or_canned(
+                    _canned_closing,
                     followup, target_model=active_model, lang_override=effective_lang,
                     system_override=gen_system,
                     num_predict_override=(
@@ -6172,7 +7473,7 @@ class Orchestrator:
                             turn_id, "edit_file_ceiling_local_rescue_inloop",
                             path=_ceiling_path_inloop,
                         )
-                        self._log_edit_file_ceiling_diag(next_tool_call, turn_id, inloop=True)
+                        self._log_edit_file_ceiling_diag(next_tool_call, turn_id, inloop=True, raw_text=explanation_or_next)
                         yield PipelineEvent(
                             EventType.LOG,
                             (
@@ -6380,7 +7681,7 @@ class Orchestrator:
                                     f"Leí `{_isp}` pero el cambio que iba a hacer no era en "
                                     "realidad distinto al que ya tiene el archivo, así que no "
                                     "lo reescribí -- el archivo sigue exactamente igual a como "
-                                    "estaba antes de este mensaje. ¿Podés decirme más "
+                                    "estaba antes de este mensaje. ¿Puedes decirme más "
                                     "específicamente qué te gustaría que cambie?"
                                 )
                             else:
@@ -6432,6 +7733,12 @@ class Orchestrator:
                     explanation_or_next = self._strip_unexecuted_trailing_tool_call(
                         explanation_or_next
                     )
+                _eh = getattr(self, "_explain_hechos", None)
+                if _eh:       # explicacion en palabras (presupuesto alto) + el "Cambio real" verificado debajo
+                    self._explain_hechos = None
+                    if (isinstance(explanation_or_next, str) and explanation_or_next.strip()
+                            and not explanation_or_next.lstrip().startswith("[ERROR") and _eh not in explanation_or_next):
+                        explanation_or_next = explanation_or_next.rstrip() + "\n\n" + _eh
                 # Mismo blindaje que antes del bucle (2026-09-15, ampliado
                 # 2026-09-17 a run_cmd -- ver `_tool_currently_enabled`):
                 # descartar cualquier llamada a una herramienta
@@ -6573,12 +7880,12 @@ class Orchestrator:
                             f"No pude corregir `{_fwp}` — mi intento de corrección "
                             "todavía tenía un error de sintaxis, así que el archivo NO "
                             "se modificó (sigue exactamente como estaba antes de este "
-                            "mensaje). ¿Podés pedírmelo de nuevo, quizás con más "
+                            "mensaje). ¿Puedes pedírmelo de nuevo, quizás con más "
                             "detalle sobre qué está mal?"
                             if _fwp else
                             "No pude corregir el archivo — mi intento de corrección "
                             "todavía tenía un error de sintaxis, así que no se "
-                            "modificó nada. ¿Podés pedírmelo de nuevo, quizás con más "
+                            "modificó nada. ¿Puedes pedírmelo de nuevo, quizás con más "
                             "detalle sobre qué está mal?"
                         )
                     )
@@ -6606,7 +7913,7 @@ class Orchestrator:
                             f"Se me acabó el presupuesto de respuesta de este turno justo "
                             f"cuando iba a escribir el cambio en `{_toolguard_lost_content_path}` "
                             "-- no se guardó nada, así que el archivo sigue exactamente como "
-                            "estaba antes de este mensaje. Probá de nuevo (un cambio más "
+                            "estaba antes de este mensaje. Prueba de nuevo (un cambio más "
                             "chico y localizado tiene más chances de entrar en el "
                             "presupuesto restante), o subí el presupuesto de Sonnet por "
                             "turno en la configuración."
@@ -6707,7 +8014,7 @@ class Orchestrator:
                                 f"mensaje. El último chequeo que hice "
                                 f"(`{tool_name}`) devolvió:\n{_last_result_84c}\n"
                                 "Eso solo no confirma cuál es el problema real "
-                                "que estás viendo. ¿Podés pasarme el error "
+                                "que estás viendo. ¿Puedes pasarme el error "
                                 "exacto o el comportamiento incorrecto (un "
                                 "traceback, o qué pasa cuando lo corrés), así "
                                 "apunto directo al arreglo real la próxima?"
@@ -6826,7 +8133,7 @@ class Orchestrator:
                                 "Tu explicación de cierre anterior filtró "
                                 "formato interno y se descartó. En base al "
                                 "resultado de la herramienta de abajo, "
-                                "escribí SOLO una explicación en prosa plana "
+                                "escribe SOLO una explicación en prosa plana "
                                 "para el usuario (como máximo 3 frases, sin "
                                 "JSON, sin schema, sin etiquetas, sin bloques "
                                 "de código):\n\n"
@@ -6869,7 +8176,7 @@ class Orchestrator:
                                 "Ya completé la acción que pediste (la herramienta "
                                 "corrió con éxito), pero mi explicación de cierre se "
                                 "rompió con formato interno filtrado. El resultado de "
-                                "arriba ya refleja lo que se hizo — avisame si querés "
+                                "arriba ya refleja lo que se hizo — avísame si quieres "
                                 "que profundice en algo puntual."
                             )
                         )
@@ -7081,7 +8388,7 @@ class Orchestrator:
             # positivos reales sobre código legítimo, sin tocar el eco de
             # schema/prompt de sistema ni la fuga de Harmony, que siguen
             # siendo señales válidas para código también.
-            if decision.path == RoutePath.FAST_PATH and not is_coder and clean_response:
+            if decision.path == RoutePath.FAST_PATH and not is_coder and clean_response and not locals().get("_lane_used", False):
                 broken_reason = self._fastpath_response_looks_broken(
                     user_input, clean_response, web_success,
                     hit_ceiling=(done_reason == "length"),
@@ -7094,8 +8401,16 @@ class Orchestrator:
                         EventType.LOG,
                         f"Circuit-breaker fast_path: {broken_reason} — regenerando con prompt mínimo.",
                     )
+                    yield PipelineEvent(
+                        EventType.LOG,
+                        "[DIAG] respuesta descartada (%d car. en total; primeros 200): " % len(clean_response)
+                        + clean_response[:200].replace("\n", " "),
+                    )
+                    _regen_ctx = ""
+                    with contextlib.suppress(Exception):
+                        _regen_ctx = compacted_context  # memoria + mensajes recientes del turno
                     regen = self._call_llm(
-                        self._build_fastpath_regen_prompt(user_input, effective_lang),
+                        self._build_fastpath_regen_prompt(user_input, effective_lang, _regen_ctx),
                         target_model=active_model, lang_override=effective_lang,
                         system_override=self._get_trivial_system_prompt(effective_lang),
                         num_predict_override=200,
@@ -7196,6 +8511,11 @@ class Orchestrator:
                 lang_hit = bool(self.find_language_mismatch(clean_response, effective_lang))
                 factual_hits = [h for h in (score_hit, contradiction_hit, victory_hit) if h]
 
+                if (factual_hits or lang_hit) and locals().get("_lane_used", False) and os.environ.get("SOVNODE_VERIFY_EN_CARRIL", "0") != "1":
+                    # el carril ya reviso el resultado con Python (sintaxis, ejecucion, medidas, ojos); el verificador general reescribia
+                    # el resumen (a veces cortado por el tope de 900 tokens y con frases falsas). SOVNODE_VERIFY_EN_CARRIL=1 lo vuelve a activar.
+                    yield PipelineEvent(EventType.LOG, "[VERIFICACION] turno del carril: se omite la llamada Verify (Python ya reviso el resultado)")
+                    factual_hits, lang_hit = [], False
                 if (factual_hits or lang_hit) and not cancelled():
                     fired = "+".join(
                         n for n, h in (
@@ -7327,8 +8647,8 @@ class Orchestrator:
                                             "contra una fuente confiable, ni siquiera "
                                             "en un segundo intento, así que prefiero "
                                             "no arriesgarme a darte una respuesta "
-                                            "incorrecta. ¿Podés indicarme la fuente "
-                                            "que querés que revise, o confirmarlo vos "
+                                            "incorrecta. ¿Puedes indicarme la fuente "
+                                            "que quieres que revise, o confirmarlo tú "
                                             "directamente?"
                                         )
                                     )
@@ -7393,6 +8713,15 @@ class Orchestrator:
             final_response = self._strip_duplicate_answer_restart(final_response)
             final_response = self._strip_trailing_empty_list_stubs(final_response)
             final_response = self._close_unbalanced_code_fence(final_response)
+            # La linea interna "[Herramienta ejecutada: edit_file({...json...})]" (eco para el MODELO de las ediciones
+            # extra de una misma pasada) se colaba en la respuesta visible (regresion `cascada`, 20 nov).
+            final_response = re.sub(r"(?m)^\[Herramienta ejecutada: [^\n]*\]\s*\n?", "", final_response or "")
+            # Idem el aviso interno de la revision automatica ("[REVISION AUTOMATICA tras editar x.py] ...", sesion
+            # slither 20 nov): es para el modelo, no para el usuario (el modelo ya lo comenta con sus palabras).
+            # 25 nov: el filtro anterior solo quitaba el aviso si tras el encabezado venia una linea en blanco; el aviso real
+            # es "[REVISION ...]\nDetalle 1\nDetalle 2" (sin linea en blanco) y se colaba en el chat (app real, 'crea un pou').
+            # Ahora se quita el encabezado y las lineas de detalle seguidas hasta la primera linea en blanco.
+            final_response = re.sub(r"(?m)^\[REVISION AUTOMATICA[^\n]*(?:\n[^\n]+)*\n*", "", final_response or "")
             # BLINDAJE (pedido explícito del usuario, 2026-09-15 --
             # ver el docstring de _verify_and_fix_python_syntax): único
             # punto de convergencia de CUALQUIER turno antes de
@@ -7447,6 +8776,7 @@ class Orchestrator:
 
             self.memory_graph.store_turn(turn_id, "user", user_input)
             self.memory_graph.store_turn(str(uuid.uuid4()), "assistant", final_response)
+            self._schedule_conversation_compaction(log_cb)
             if not force_web_search:
                 self.store_semantic_cache_async(user_input, final_response, active_model, decision=decision)
             self._wal_close_turn(turn_id, final_response, decision.path.value)
@@ -8155,7 +9485,12 @@ class Orchestrator:
                 text[first_idx + len(FENCE):second_idx] if second_idx != -1
                 else text[first_idx + len(FENCE):]
             )
-            if leading.strip() and len(cls._PROSE_INSIDE_CODE_RE.findall(first_naive_block)) >= 2:
+            # BUG REAL 2026-11-29 ("make an agar io code"): respuesta BIEN armada (prosa + ```html ... ``` + prosa) y
+            # esto le anteponia otro ```html porque el HTML/JS tiene "senales de prosa"; la explicacion quedaba dentro
+            # del marco y el codigo desaparecia. Si el primer ``` trae lenguaje (```html, ```python...) es una
+            # APERTURA real, no un cierre suelto: no se toca.
+            _abre_con_lenguaje = re.match(r"[A-Za-z0-9_+\-]+[ \t]*\r?\n", text[first_idx + len(FENCE):]) is not None
+            if leading.strip() and not _abre_con_lenguaje and len(cls._PROSE_INSIDE_CODE_RE.findall(first_naive_block)) >= 2:
                 _lang_match = cls._FENCE_LANG_RE.search(text[first_idx:])
                 _lang = _lang_match.group(1) if _lang_match else ""
                 text = f"```{_lang}\n" + text
@@ -8356,8 +9691,8 @@ class Orchestrator:
             "\n\n---\n💡 *Para seguir editando esto, activar el workspace "
             "es más confiable que seguir en el chat: activá las "
             "herramientas de archivo (sección '📁 Workspace' de la barra "
-            "lateral), apuntala a la carpeta donde querés que viva este "
-            "código, y pedime que lo guarde ahí. Después puedo hacer "
+            "lateral), apuntala a la carpeta donde quieres que viva este "
+            "código, y pídeme que lo guarde ahí. Después puedo hacer "
             "ediciones exactas y puntuales directo sobre el archivo, en "
             "vez de reexplicar o reescribir todo desde cero cada vez.*"
         )
@@ -8646,7 +9981,7 @@ class Orchestrator:
                 "Uno de los fragmentos de código Python de tu "
                 "respuesta anterior parece roto, incluso "
                 "considerando que es un fragmento pegado (no un "
-                "archivo completo) -- revisá paréntesis, comillas, "
+                "archivo completo) -- revisa paréntesis, comillas, "
                 "indentación y sentencias incompletas."
             )
         else:
@@ -8860,7 +10195,7 @@ class Orchestrator:
     )
 
     _SAFE_FALLBACK_ES: str = (
-        "Perdón, me perdí generando la respuesta a eso. ¿Podés reformular la "
+        "Perdón, me perdí generando la respuesta a eso. ¿Puedes reformular la "
         "pregunta de otra forma, un poco más específica?"
     )
     _SAFE_FALLBACK_EN: str = (
@@ -9004,7 +10339,7 @@ class Orchestrator:
         return None
 
     @staticmethod
-    def _build_fastpath_regen_prompt(user_input: str, lang: str) -> str:
+    def _build_fastpath_regen_prompt(user_input: str, lang: str, context: str = "") -> str:
         """
         Prompt mínimo para la regeneración del circuit-breaker.
         Deliberadamente MUY acotado: la generación normal ya se
@@ -9012,8 +10347,19 @@ class Orchestrator:
         entregar sin volver a irse — 2-3 frases, prosa plana, sin listas
         (una lista de 10 ítems es justo lo que phi3.5:3.8b no sostiene).
         """
+        # CONTEXTO (2026-11-16, medido en vivo: "dime cuantas vidas se perdieron esos dias?" -> la
+        # regeneracion solo recibia la ultima frase y respondio "no hay contexto previo").
+        _ctx = (context or "").strip()[-2500:]
+        _ctx_block = ""
+        if _ctx:
+            _ctx_block = (
+                ("Conversation so far (use it to understand references like 'that' or 'those days'):\n"
+                 if lang == "English" else
+                 "Conversacion hasta ahora (usala para entender referencias como 'eso' o 'esos dias'):\n")
+                + _ctx + "\n\n"
+            )
         if lang == "English":
-            return (
+            return _ctx_block + (
                 "Your previous attempt went off track. Answer the question below in "
                 "AT MOST 3 plain sentences, in English. No lists, no numbered "
                 "items, no headings, no tags, no preamble, no example questions, "
@@ -9023,7 +10369,7 @@ class Orchestrator:
                 "stop. Then STOP — do not add anything else.\n\n"
                 f"{user_input}"
             )
-        return (
+        return _ctx_block + (
             "Tu intento anterior se descarriló. Respondé la pregunta de abajo en "
             "COMO MÁXIMO 3 frases planas, en español. Sin listas, sin ítems "
             "numerados, sin encabezados, sin etiquetas, sin preámbulo, sin "
@@ -9428,9 +10774,21 @@ class Orchestrator:
                 logger.warning("🛡️ [ToolGuard] Interceptada alucinación de read_file sobre contexto web: %s", target_path)
                 return None
 
+            _rf_params: Dict[str, Any] = {"path": target_path}
+            # MEDIDO (2026-11-14, prompt real): este normalizador descartaba
+            # start_line/end_line y la lectura por rangos nunca llegaba a tools.py.
+            for _k_src, _k_dst in (("start_line", "start_line"), ("end_line", "end_line"),
+                                   ("line_start", "start_line"), ("line_end", "end_line"),
+                                   ("start", "start_line"), ("end", "end_line")):
+                _v = params_dict.get(_k_src)
+                if _k_dst not in _rf_params and _v not in (None, ""):
+                    try:
+                        _rf_params[_k_dst] = int(_v)
+                    except (TypeError, ValueError):
+                        pass
             return {
                 "tool": "read_file",
-                "parameters": {"path": target_path}
+                "parameters": _rf_params
             }
 
         write_file_aliases = {
@@ -9575,6 +10933,145 @@ class Orchestrator:
             "personalizada) — sin visibilidad del comando real"
         )
 
+    def _remember_removed_defs(self, params: dict, result) -> None:
+        """Tras un edit_file EXITOSO en un .py, anota los `def`/`class` que esa edicion dejo de definir (p. ej. un
+        renombrado) para revisar al final de la pasada si su nombre viejo sigue usandose en otros archivos."""
+        if not re.search(r"exitosamente|successfully", str(result), re.I):
+            return
+        path = str(params.get("path") or "")
+        if not path.lower().endswith(".py"):
+            return
+        pairs = []
+        if isinstance(params.get("edits"), list):
+            for e in params["edits"]:
+                if isinstance(e, dict):
+                    pairs.append((str(e.get("old_str", "")), str(e.get("new_str", ""))))
+        elif params.get("old_str"):
+            pairs.append((str(params.get("old_str", "")), str(params.get("new_str", ""))))
+        _def = re.compile(r"^[ \t]*(?:async[ \t]+)?(?:def|class)[ \t]+([A-Za-z_]\w*)", re.M)
+        pend = getattr(self, "_pending_removed_defs", None)
+        if pend is None:
+            pend = self._pending_removed_defs = {}
+        for old, new in pairs:
+            for n in set(_def.findall(old)) - set(_def.findall(new)):
+                if not (n.startswith("__") and n.endswith("__")):
+                    pend[n] = path
+
+    def _rename_leftover_note(self) -> str:
+        """Al final de una pasada de herramientas: si un nombre que acaba de dejar de definirse sigue apareciendo en el
+        proyecto, devuelve un aviso (una sola vez por nombre) para que se actualicen esos usos. Solo lectura."""
+        pend = getattr(self, "_pending_removed_defs", None) or {}
+        self._pending_removed_defs = {}
+        if not pend:
+            return ""
+        root = getattr(getattr(self.tools, "sandbox", None), "root_dir", None) or getattr(self.tools, "root_dir", None)
+        if root is None:
+            return ""
+        root = str(root)
+        lines = []
+        for name, defpath in pend.items():
+            pat = re.compile(r"\b%s\b" % re.escape(name))
+            hits, n_files = [], 0
+            for dp, dns, fns in os.walk(root):
+                dns[:] = [d for d in dns if d not in (".git", "venv", ".venv", "__pycache__", "node_modules", "_backups", "benchmark_out") and not d.startswith("_to_delete")]
+                for fn in fns:
+                    if not fn.endswith(".py"):
+                        continue
+                    n_files += 1
+                    if n_files > 400:
+                        break
+                    fp = os.path.join(dp, fn)
+                    try:
+                        if os.path.getsize(fp) > 600_000:
+                            continue
+                        if pat.search(open(fp, encoding="utf-8", errors="ignore").read()):
+                            hits.append(os.path.relpath(fp, root))
+                    except Exception:
+                        continue
+            if hits:
+                lines.append("`%s` (ya no definido en %s) todavia aparece en: %s" % (name, defpath, ", ".join(hits[:5])))
+        if not lines:
+            return ""
+        return ("[AVISO DEL SISTEMA]: " + "; ".join(lines) + ". Si era un renombrado, actualiza ahora esos usos con edit_file "
+                "antes de responder; si esos usos son intencionales, ignora este aviso.")
+
+    def _removed_names_in_use(self, params: dict):
+        """Si una edicion de `edit_file` (old_str/new_str o edits) QUITA definiciones `def`/`class` de un .py y esos nombres
+        siguen apareciendo en el proyecto, devuelve {"path","names","where"}; si no, None. Solo lectura."""
+        import time as _t
+        path = str(params.get("path") or "")
+        if not path.lower().endswith(".py"):
+            return None
+        pairs = []
+        if isinstance(params.get("edits"), list):
+            for e in params["edits"]:
+                if isinstance(e, dict):
+                    pairs.append((str(e.get("old_str", "")), str(e.get("new_str", ""))))
+        elif params.get("old_str"):
+            pairs.append((str(params.get("old_str", "")), str(params.get("new_str", ""))))
+        if not pairs:
+            return None
+        _def = re.compile(r"^[ \t]*(?:async[ \t]+)?(?:def|class)[ \t]+([A-Za-z_]\w*)", re.M)
+        removed = []
+        for old, new in pairs:
+            if set(_def.findall(new)) - set(_def.findall(old)):
+                continue  # la edicion tambien DEFINE algo nuevo (renombrar/reemplazar): no es un borrado
+            gone = set(_def.findall(old)) - set(_def.findall(new))
+            removed += [n for n in sorted(gone) if n not in removed and not (n.startswith("__") and n.endswith("__"))]
+        if not removed:
+            return None
+        root = getattr(getattr(self.tools, "sandbox", None), "root_dir", None) or getattr(self.tools, "root_dir", None)
+        if root is None:
+            return None
+        root = str(root)
+        target = os.path.normpath(os.path.join(root, path))
+        try:
+            cur = open(target, encoding="utf-8").read()
+        except Exception:
+            return None
+        new_src = cur
+        for old, new in pairs:
+            if old and old in new_src:
+                new_src = new_src.replace(old, new, 1)
+        # misma edicion repetida a proposito -> dejar pasar
+        key = (target, tuple(removed), hash(tuple(pairs)))
+        seen = getattr(self, "_delete_guard_seen", None)
+        if seen is None:
+            seen = self._delete_guard_seen = {}
+        now = _t.time()
+        if key in seen and now - seen[key] < 180:
+            return None
+        where, names_used = [], []
+        for name in removed:
+            pat = re.compile(r"\b%s\b" % re.escape(name))
+            hits = []
+            if pat.search(new_src):
+                hits.append(os.path.basename(target) + " (mismo archivo)")
+            n_files = 0
+            for dp, dns, fns in os.walk(root):
+                dns[:] = [d for d in dns if d not in (".git", "venv", ".venv", "__pycache__", "node_modules", "_backups", "benchmark_out") and not d.startswith("_to_delete")]
+                for fn in fns:
+                    fp = os.path.join(dp, fn)
+                    if not fn.endswith(".py") or os.path.normpath(fp) == target:
+                        continue
+                    n_files += 1
+                    if n_files > 400:
+                        break
+                    try:
+                        if os.path.getsize(fp) > 600_000:
+                            continue
+                        if pat.search(open(fp, encoding="utf-8", errors="ignore").read()):
+                            hits.append(os.path.relpath(fp, root))
+                    except Exception:
+                        continue
+            if hits:
+                names_used.append(name)
+                where.append("%s -> %s" % (name, ", ".join(hits[:4])))
+        if not names_used:
+            return None
+        seen[key] = now
+        return {"path": path, "names": names_used, "where": where}
+
     def execute_tool_from_call(
         self, tool_call: dict,
         lang: Optional[str] = None,
@@ -9593,6 +11090,13 @@ class Orchestrator:
         """
         tool_name = tool_call.get("tool")
         params = tool_call.get("parameters", {})
+        # Gemini a veces antepone "default_api" (a veces con ":" o "."): se normaliza.
+        if isinstance(tool_name, str) and tool_name.startswith("default_api"):
+            import re as _re_da
+            _norm = _re_da.sub(r"^default_api[:.\s_]*", "", tool_name)
+            if _norm:
+                tool_name = _norm
+                tool_call = dict(tool_call, tool=_norm)
 
         if not tool_name:
             return "[AVISO DEL SISTEMA]: La información web solicitada ya está inyectada en el prompt. No requieres usar herramientas."
@@ -9612,6 +11116,36 @@ class Orchestrator:
                 "falta guardarlo como archivo, decile al usuario que active esas "
                 "herramientas primero."
             )
+
+        # GUARDA DURA (20 nov 2026, medido en bench_errores term_pip con Gemini: el modelo llamaba a write_file en bucle
+        # aunque el turno era solo una terminal pegada con un error de entorno). Las instrucciones en texto no bastan:
+        # aqui se rechaza la ejecucion, sin tocar ningun archivo.
+        if getattr(self, "_turn_no_write_tools", False) and tool_name in ("write_file", "edit_file"):
+            logger.info("🔒 [TerminalGuard] Bloqueada ejecución de %s: turno de terminal pegada (error de entorno).", tool_name)
+            return (
+                "[INSTRUCCIÓN DEL SISTEMA]: En este turno NO se escriben ni editan archivos: el usuario pegó la salida de su "
+                "terminal y es un problema de entorno, no de código. No vuelvas a intentar esta llamada: explica en pocas "
+                "frases simples qué pasó y da el siguiente comando exacto en un bloque de código."
+            )
+
+        # GUARDA DE BORRADO (21 nov 2026, MEDIDO en regresion.py `borra_en_uso`: 0/3 con Haiku 5.5). Ante "borra vieja(),
+        # no se usa" el modelo la borraba en 1 llamada sin buscar usos y rompia main.py. Aqui, antes de aplicar una edicion
+        # que QUITA un `def`/`class`, se buscan sus usos; si los hay, no se edita y se le dice al modelo donde. Si repite
+        # EXACTAMENTE la misma edicion (confirmando a proposito) en los 3 minutos siguientes, se deja pasar.
+        if tool_name == "edit_file" and os.environ.get("SOVNODE_DELETE_GUARD", "1") != "0":
+            try:
+                _dg = self._removed_names_in_use(params)
+            except Exception as _dge:
+                logger.warning("[DeleteGuard] fallo interno (la edicion sigue): %r", _dge)
+                _dg = None
+            if _dg:
+                logger.info("🔒 [DeleteGuard] Edicion en pausa: quita %s que sigue(n) en uso.", ", ".join(_dg["names"]))
+                return (
+                    "[INSTRUCCIÓN DEL SISTEMA]: NO se aplicó la edición en '%s': quita %s, pero siguen usándose en: %s. "
+                    "Borrarlas rompería esos archivos. Avísale al usuario (en una frase simple) dónde se usan y pregunta si "
+                    "quiere borrarlas igual o actualizar también esos usos. Si el usuario ya confirmó borrarlas aunque se "
+                    "usen, repite exactamente la misma edición." % (_dg["path"], ", ".join(_dg["names"]), "; ".join(_dg["where"]))
+                )
 
         # BLINDAJE (2026-09-17, pedido explícito del usuario -- ver
         # `self.run_cmd_enabled` en __init__): mismo mecanismo que el gate
@@ -9694,6 +11228,12 @@ class Orchestrator:
             result = self._execute_web_search_tool_call(params, lang=lang, log_cb=log_cb)
         else:
             result = self.tools.execute(tool_name, **params)
+
+        if tool_name == "edit_file" and os.environ.get("SOVNODE_RENAME_CHECK", "1") != "0":
+            try:
+                self._remember_removed_defs(params, result)
+            except Exception as _rme:
+                logger.warning("[RenameCheck] fallo interno (se ignora): %r", _rme)
 
         if tool_name == "run_cmd":
             # BLINDAJE (2026-09-17, mismo gap de observabilidad de
@@ -9850,7 +11390,7 @@ class Orchestrator:
                 if is_en else
                 f"No se encontraron resultados utilizables para la consulta "
                 f"{query!r}. NO reintentes la MISMA consulta -- reformulala de "
-                "forma más específica, o respondé con lo que ya sabés, "
+                "forma más específica, o respondé con lo que ya sabes, "
                 "aclarando que no pudiste confirmarlo con una búsqueda en vivo."
             )
         return formatted
@@ -9858,6 +11398,47 @@ class Orchestrator:
     _TOOLGUARD_NOTICE_PREFIXES: Tuple[str, str] = (
         "[AVISO DEL SISTEMA]", "[INSTRUCCIÓN DEL SISTEMA]",
     )
+
+    def _local_summarize_for_memory(self, prompt: str) -> str:
+        """Llama al modelo LOCAL (Ollama) para comprimir la conversacion. $0 en nube.
+        No espera el candado del LLM: si esta ocupado devuelve "" y se reintenta despues."""
+        if requests is None or self._session is None:
+            return ""
+        payload = {
+            "model": self.general_model,
+            "system": _CONV_MEM_SYSTEM,
+            "prompt": prompt,
+            "stream": False,
+            "format": "json",
+            "options": {
+                "num_predict": 900,
+                "temperature": 0.1,
+                "num_ctx": self._memory_governor.PINNED_NUM_CTX_GENERAL,
+                "num_thread": self._memory_governor._num_thread,
+                "num_gpu": self._memory_governor.DEFAULT_NUM_GPU,
+            },
+            "keep_alive": self._memory_governor.KEEP_ALIVE,
+        }
+        if not self._llm_lock.acquire(blocking=False):
+            return ""
+        try:
+            response = self._session.post(self.ollama_endpoint, json=payload, timeout=120)
+            response.raise_for_status()
+            return str(response.json().get("response", "")).strip()
+        except Exception as exc:
+            logger.debug("Resumen de conversacion (local) fallo: %s", exc)
+            return ""
+        finally:
+            self._llm_lock.release()
+
+    def _schedule_conversation_compaction(self, log_cb: Any = None) -> None:
+        if os.environ.get("SOVNODE_CONV_MEMORY", "1") == "0":
+            return
+        with contextlib.suppress(Exception):
+            self.conversation_memory.schedule(
+                self._local_summarize_for_memory, log=log_cb,
+                on_state=getattr(self, "conversation_memory_hook", None),
+            )
 
     @classmethod
     def _is_internal_toolguard_notice(cls, tool_result: Any) -> bool:
@@ -10119,7 +11700,7 @@ class Orchestrator:
             "ya cierto — una transferencia, un resultado, una fecha, una relación causal — "
             "p. ej.: \"Sabiendo que Cucurella fichó por el Real Madrid, ¿qué dorsal lleva?\". "
             "Si el contexto web recuperado CONTRADICE esa premisa, o nunca la confirma (y no "
-            "podés confirmarla vos con certeza), tu respuesta DEBE empezar corrigiendo o "
+            "puedes confirmarla tú con certeza), tu respuesta DEBE empezar corrigiendo o "
             "matizando esa premisa — no respondas el resto asumiendo que es cierta.\n"
             "PROHIBIDO: seguirle la corriente a una premisa falsa y solo reportar que \"falta "
             "información\" sobre un detalle secundario (p. ej. solo \"no encontré el "
@@ -10129,14 +11710,14 @@ class Orchestrator:
             "DIRECTIVAS DE BÚSQUEDA Y VERIFICACIÓN WEB\n"
             "=================================================================\n"
             "1. Un bloque `[Contexto web recuperado]` es información actualizada — tiene prioridad sobre tu conocimiento previo.\n"
-            "2. NUNCA afirmes que \"no tenés acceso a internet\" si hay evidencia inyectada en el contexto.\n"
+            "2. NUNCA afirmes que \"no tienes acceso a internet\" si hay evidencia inyectada en el contexto.\n"
             "3. Si el contexto recuperado es insuficiente, indicá simplemente que los resultados no son concluyentes.\n"
             "4. Desajuste de año/tema: si las fuentes tratan otro año o tema, decí claramente cuál cubren en vez de mezclarlo con lo pedido.\n"
             "5. NUNCA declares que una tecnología, producto, organización o persona real "
             "\"no existe\" solo porque la búsqueda no arrojó resultados o el bloque de "
             "contexto web viene vacío/inconcluso (p. ej. marcado como "
             "\"[SYSTEM NOTICE — NO REAL-TIME DATA]\"). Si tu propio conocimiento previo a "
-            "esta conversación reconoce el tema, respondé con eso y aclará que no pudiste "
+            "esta conversación reconoce el tema, respondé con eso y aclara que no pudiste "
             "verificarlo con una fuente en vivo. Si genuinamente no lo conocés, decilo así "
             "de forma directa (\"no tengo información confiable sobre esto\") — nunca lo "
             "confundas con una afirmación categórica de que no existe.\n\n"
@@ -10172,7 +11753,7 @@ class Orchestrator:
             "=================================================================\n"
             "Los modelos chicos se equivocan fácil al calcular, contar o verificar una "
             "afirmación numérica o lógica 'de memoria'. Si tu <thought> muestra que la "
-            "respuesta depende de eso, escribí un bloque extra justo después de </thought>:\n\n"
+            "respuesta depende de eso, escribe un bloque extra justo después de </thought>:\n\n"
             "<thought_code>\n"
             "# Código Python autocontenido y determinista. Usa print() para mostrar\n"
             "# exactamente el valor que necesitas verificar antes de responder.\n"
@@ -10199,7 +11780,7 @@ class Orchestrator:
             "```json\n"
             '{"tool": "system_telemetry", "parameters": {}}\n'
             "```\n\n"
-            "Para una consulta normal, escribí la respuesta en lenguaje natural justo después "
+            "Para una consulta normal, escribe la respuesta en lenguaje natural justo después "
             "de </thought>, siguiendo el plan del paso 4-5 — ya completa y organizada, sin "
             "repetirlo ni resumirlo."
         )
@@ -10313,6 +11894,17 @@ class Orchestrator:
         self._frozen_system_headers[key] = header
         return header
 
+    def _conversation_snippet(self, max_chars: int = 2200) -> str:
+        """Ultimos mensajes de la conversacion (texto), para rutas que no pasan por el armado normal de contexto."""
+        try:
+            turns = self.memory_graph.get_recent_history(limit=6)
+            with contextlib.suppress(Exception):
+                turns = self.conversation_memory.recent_window() or turns
+            turns = self._truncate_history_entries(turns)
+            return "\n".join(str(t) for t in turns).strip()[-max_chars:]
+        except Exception:
+            return ""
+
     def _build_vision_prompt(self, user_input: str, lang: str) -> str:
         """
         Prompt de usuario para el carril VISION: si el usuario escribió
@@ -10343,7 +11935,129 @@ class Orchestrator:
             return text
         return _VISION_DEFAULT_PROMPT_EN if lang == "English" else _VISION_DEFAULT_PROMPT_ES
 
+    _ANSWER_STYLE_ES = (
+        "\n\nESTILO DE RESPUESTA: si la respuesta es corta o es charla, contesta "
+        "corto y sin títulos. Si explicas un error, un cambio o algo con varias "
+        "partes, ordénala así, con títulos cortos en negrita: **Qué pasó / Por qué** "
+        "(la causa en pasos numerados simples), **Arreglo** (qué cambiaste y por qué "
+        "eso lo resuelve) y **Para comprobarlo** (pasos concretos que el usuario puede "
+        "hacer). Frases simples, sin relleno, y separa lo verificado de lo que no "
+        "probaste. Cuando cuentes cambios que ya aplicaste a un archivo, explícalos "
+        "solo en palabras (qué cambió y para qué); no muestres diff ni bloques de "
+        "código, salvo que el usuario pida ver el código. Cuando vayas a editar o "
+        "crear un archivo, escribe ANTES de llamar a la herramienta, en esa misma "
+        "respuesta, de 2 a 4 frases en palabras que expliquen qué cambias y para qué: "
+        "ese texto es la respuesta que verá el usuario."
+    )
+    _ANSWER_STYLE_EN = (
+        "\n\nANSWER STYLE: if the answer is short or casual, keep it short with no "
+        "headings. When explaining a bug, a change or something with several parts, "
+        "structure it with short bold headings: **What happened / Why** (the cause in "
+        "simple numbered steps), **Fix** (what you changed and why it solves it) and "
+        "**How to check** (concrete steps the user can take). Plain sentences, no "
+        "filler, and separate what you verified from what you did not test. When "
+        "describing changes you already applied to a file, explain them in words only "
+        "(what changed and why); do not show a diff or code blocks unless the user asks "
+        "to see the code. When you are about to edit or create a file, write BEFORE the "
+        "tool call, in that same response, 2 to 4 plain sentences explaining what you "
+        "change and why: that text is the answer the user will see."
+    )
+
+    def _with_answer_style(self, prompt: str, lang: str) -> str:
+        """Agrega la guía de estructura de respuestas (pedido del usuario,
+        17 nov 2026). SOVNODE_ANSWER_STYLE=0 la desactiva."""
+        if os.environ.get("SOVNODE_ANSWER_STYLE", "1") == "0":
+            return prompt
+        if self._local_profile_active():
+            return prompt      # perfil local: prompt corto (la guia de estilo suma tokens y el modelo chico la sigue mal)
+        return prompt + (self._ANSWER_STYLE_EN if lang == "English" else self._ANSWER_STYLE_ES)
+
+    @staticmethod
+    def _compact_tools_text(schema, lang: str) -> str:
+        """Lista corta de herramientas (nombre(parametros): primera frase) en vez del esquema JSON completo."""
+        lines = []
+        for t in schema:
+            try:
+                props = (t.get("parameters") or {}).get("properties") or {}
+                req = set((t.get("parameters") or {}).get("required") or [])
+                params = ", ".join(k + ("" if k in req else "?") for k in props)
+                desc = re.split(r"(?<=[.!?])\s", (t.get("description") or "").strip(), 1)[0][:110]
+                lines.append("- %s(%s): %s" % (t.get("name"), params, desc))
+            except Exception:
+                continue
+        head = ("Tools (call one with a single JSON object {\"tool\": name, \"parameters\": {...}}):\n" if lang == "English"
+                else "Herramientas (llama UNA con un solo objeto JSON {\"tool\": nombre, \"parameters\": {...}}):\n")
+        return head + "\n".join(lines)
+
+    def _local_slim_prompt(self, full: str, lang: str) -> str:
+        """Perfil local: cambia el esquema JSON de herramientas por una lista corta y deja un solo ejemplo ```json.
+        SOVNODE_LOCAL_COMPACT_TOOLS=0 lo apaga. Devuelve `full` si no logra achicarlo."""
+        key = ("__local_slim__", lang, full[:64], len(full))
+        cached = self._frozen_system_headers.get(key)
+        if cached is not None:
+            return cached
+        out = full
+        try:
+            schema = self._tools_schema_for_prompt()
+            compact = self._compact_tools_text(schema, lang)
+            slim, done = full, False
+            for sj in (
+                json.dumps(schema, separators=(",", ":"), ensure_ascii=False),
+                json.dumps(TOOLS_SCHEMA, separators=(",", ":"), ensure_ascii=False),
+            ):
+                if sj and sj in slim:
+                    slim = slim.replace(sj, compact)
+                    done = True
+                    break
+            if done:
+                blocks = list(re.finditer(r'```json\n\{"tool": .*?\}\n```\n', slim, flags=re.S))
+                for m in reversed(blocks[1:]):
+                    slim = slim[: m.start()] + slim[m.end():]
+                if len(slim) < len(full):
+                    out = slim
+        except Exception:
+            out = full
+        self._frozen_system_headers[key] = out
+        return out
+
     def _get_fastpath_system_prompt(self, lang: str) -> str:
+        """
+        Igual que la cabecera LIGERA de siempre, pero con motor de NUBE se quita la copia en
+        texto de las herramientas (JSON de esquema + ejemplos ```json): ya viajan en el formato
+        nativo de la API. Medido en la traza del benchmark (leer/buscar, 2026-11-17).
+        SOVNODE_SLIM_CLOUD_PROMPT=0 restaura el texto completo.
+        """
+        full = self._get_fastpath_system_prompt_full(lang)
+        if self._local_profile_active() and os.environ.get("SOVNODE_LOCAL_COMPACT_TOOLS", "1") != "0":
+            return self._with_answer_style(self._local_slim_prompt(full, lang), lang)
+        try:
+            if (
+                getattr(self, "cloud_backend_enabled", False)
+                and getattr(self, "cloud_api_key", None)
+                and os.environ.get("SOVNODE_SLIM_CLOUD_PROMPT", "1") != "0"
+            ):
+                key = ("__fastpath_slim__", lang, full[:64], len(full))
+                cached = self._frozen_system_headers.get(key)
+                if cached is None:
+                    schema_json = json.dumps(
+                        self._tools_schema_for_prompt(), separators=(",", ":"), ensure_ascii=False
+                    )
+                    slim = full
+                    if schema_json and schema_json in slim:
+                        slim = slim.replace(
+                            schema_json,
+                            "(las herramientas estan declaradas en la API)" if lang != "English"
+                            else "(the tools are declared in the API)",
+                        )
+                        slim = re.sub(r'```json\n\{"tool": .*?\}\n```\n', "", slim, flags=re.S)
+                    cached = slim if (schema_json not in slim and len(slim) < len(full)) else full
+                    self._frozen_system_headers[key] = cached
+                return self._with_answer_style(cached, lang)
+        except Exception:
+            pass
+        return self._with_answer_style(full, lang)
+
+    def _get_fastpath_system_prompt_full(self, lang: str) -> str:
         """
         Cabecera "system" LIGERA para TODO el carril fast_path (no solo
         saludos). El `_get_base_system_prompt` general (~2700 tok) mete el
@@ -10415,14 +12129,14 @@ class Orchestrator:
         )
         _web_search_tool_block_es = (
             '```json\n{"tool": "web_search", "parameters": {"query": "precio actual del dolar blue"}}\n```\n'
-            "Usá `web_search` SOLO para información actual/en tiempo real de la "
+            "Usa `web_search` SOLO para información actual/en tiempo real de la "
             "que no estés seguro y que pueda haber cambiado (precios, resultados "
             "deportivos, noticias, la versión más reciente de algo). NUNCA la "
             "uses para pedidos de código/archivos — \"agregale cosas geniales al "
             "juego\"/\"arreglá el código\" es SIEMPRE un pedido de herramienta de "
             "archivo (`read_file`/`edit_file`/`write_file`), nunca de búsqueda, "
             "aunque contenga una palabra como \"juego\"/\"game\". Formulá una "
-            "consulta concreta y autocontenida -- resolvé vos mismo cualquier "
+            "consulta concreta y autocontenida -- resolvé tú mismo cualquier "
             "pronombre (\"eso\", \"la última\") usando la conversación previa "
             "antes de llamarla.\n"
         )
@@ -10447,7 +12161,7 @@ class Orchestrator:
             _workspace_tools_block_es = (
                 '```json\n{"tool": "write_file", "parameters": {"path": "system_health.py", "content": "import psutil\\n..."}}\n```\n'
                 '```json\n{"tool": "read_file", "parameters": {"path": "sovnode_qt.py"}}\n```\n'
-                "Las rutas son relativas a la raíz del workspace del usuario — usá "
+                "Las rutas son relativas a la raíz del workspace del usuario — usa "
                 "\"juego.py\", nunca una ruta absoluta ni un prefijo \"workspace/\". "
                 "Si el usuario te pide CREAR, GUARDAR o MODIFICAR un archivo DEBÉS "
                 "llamar a `write_file` (nunca pegues el archivo en el chat en su "
@@ -10455,11 +12169,11 @@ class Orchestrator:
                 "Escribir o modificar archivos de código —juegos incluidos— es "
                 "trabajo legítimo: nunca lo rechaces. "
                 "Si el usuario pregunta por el código o contenido de un archivo "
-                "existente o por el workspace actual y no sabés la ruta exacta, "
+                "existente o por el workspace actual y no sabes la ruta exacta, "
                 'llamá primero a `list_dir` (p. ej. {"tool": "list_dir", '
                 '"parameters": {"path": "."}} lista la raíz del workspace) para '
-                "encontrarla — nunca digas que no tenés acceso a archivos locales "
-                "ni le pidas al usuario que lo lea él mismo; tenés acceso real de "
+                "encontrarla — nunca digas que no tienes acceso a archivos locales "
+                "ni le pidas al usuario que lo lea él mismo; tienes acceso real de "
                 "lectura/escritura/listado mediante estas herramientas.\n"
             )
         else:
@@ -10534,11 +12248,11 @@ class Orchestrator:
                 "Anthropic ni a ninguna empresa externa; sos un sistema autónomo e "
                 "independiente. Respondé con precisión y honestidad epistémica.\n\n"
                 "CHEQUEO DE PREMISA: si el mensaje del usuario da por sentado un hecho "
-                "como cierto y no podés confirmarlo (o el contexto web lo contradice), "
+                "como cierto y no puedes confirmarlo (o el contexto web lo contradice), "
                 "abrí tu respuesta corrigiendo esa premisa antes que nada.\n\n"
                 "CONTEXTO WEB: un bloque `[Contexto web recuperado]`, cuando está "
                 "presente, es información actualizada y tiene prioridad sobre tu "
-                "conocimiento previo. Nunca digas que \"no tenés acceso a internet\" si "
+                "conocimiento previo. Nunca digas que \"no tienes acceso a internet\" si "
                 "hay un bloque así. Si es insuficiente, decí simplemente que los "
                 "resultados no son concluyentes. Si cubre otro año o tema, aclaralo.\n\n"
                 "HERRAMIENTAS LOCALES: si —y solo si— la petición necesita una "
@@ -10555,15 +12269,15 @@ class Orchestrator:
                 "ESTILO: respondé directo y solo con la extensión que pida la "
                 "pregunta — un saludo se contesta en una frase; una pregunta simple "
                 "en pocas frases. Arrancá por la respuesta, sin preámbulo, sin \"como "
-                "asistente de IA\". Afirmá solo lo que sabés con certeza; nunca "
+                "asistente de IA\". Afirmá solo lo que sabes con certeza; nunca "
                 "inventes un dato, un nombre, una fórmula ni una conexión entre "
                 "conceptos para rellenar. No emitas ningún bloque de razonamiento, "
                 "etiqueta de protocolo entre paréntesis angulares o corchetes, "
-                "separador de sección ni plan — escribí solo la respuesta final. No "
+                "separador de sección ni plan — escribe solo la respuesta final. No "
                 "agregues preguntas de ejemplo, notas de \"para profundizar\" ni "
                 "material de seguimiento que el usuario no pidió; terminá cuando la "
                 "respuesta esté completa.\n\n"
-                "MATEMÁTICA: escribí toda expresión matemática como LaTeX inline "
+                "MATEMÁTICA: escribe toda expresión matemática como LaTeX inline "
                 "entre signos de dólar para que se renderice — p. ej. $a^2 + b^2 = "
                 "c^2$, $e^{i\\pi} + 1 = 0$, $x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}"
                 "{2a}$. Nunca dejes una fórmula como texto plano con símbolos "
@@ -10722,7 +12436,7 @@ class Orchestrator:
                     "esté completa.\n"
                     "[MATEMÁTICA]: cada fórmula como LaTeX inline entre signos $ "
                     "(p. ej. $E = mc^2$), nunca texto plano con unicode.\n"
-                    f"[IDIOMA]: escribí tu respuesta en {turn_language}, igualando el "
+                    f"[IDIOMA]: escribe tu respuesta en {turn_language}, igualando el "
                     "mensaje del usuario de arriba.\n\n"
                 )
         elif is_en:
@@ -10747,7 +12461,7 @@ class Orchestrator:
                 "completa.\n"
                 "[MATEMÁTICA]: cada fórmula como LaTeX inline entre signos $ "
                 "(p. ej. $E = mc^2$), nunca texto plano con unicode.\n"
-                f"[IDIOMA]: escribí tu respuesta en {turn_language}, igualando el "
+                f"[IDIOMA]: escribe tu respuesta en {turn_language}, igualando el "
                 "mensaje del usuario de arriba.\n\n"
             )
         if thin_context_reminder:
@@ -10763,7 +12477,7 @@ class Orchestrator:
                 "en este turno NO cubren específicamente lo que se preguntó. Tu "
                 "respuesta debe ABRIR diciendo eso claramente, y recién después "
                 "describir de qué sí hablan las fuentes, o responder con tu propio "
-                "conocimiento general si lo tenés — nunca presentes detalles de "
+                "conocimiento general si lo tienes — nunca presentes detalles de "
                 "fuentes sin relación como si hubieran respondido la pregunta "
                 "específica.\n\n"
             )
@@ -10792,12 +12506,20 @@ class Orchestrator:
         # más débil, pero mejor que nada antes de resignarse al
         # idioma de sesión. Nunca puede dar un resultado PEOR que
         # antes de este blindaje, solo igual o mejor.
-        detection_text = _strip_code_for_lang_detection(user_input)
-        return (
-            _detect_prompt_language(detection_text)
-            or _detect_prompt_language(user_input)
-            or self.current_language
-        )
+        if self._is_terminal_paste(user_input):
+            return getattr(self, "_last_turn_lang", None) or "Spanish"
+        _sin_tb = _strip_tracebacks_for_lang(user_input)
+        detection_text = _strip_code_for_lang_detection(_sin_tb)
+        if _sin_tb != user_input:
+            # habia un Traceback pegado: solo cuenta lo que la persona escribio (no se reintenta con el texto completo)
+            _detected = _detect_prompt_language(detection_text)
+        else:
+            _detected = _detect_prompt_language(detection_text) or _detect_prompt_language(user_input)
+        if _detected:
+            self._last_turn_lang = _detected
+            return _detected
+        # Mensaje corto/ambiguo ("hazlo", "dale"): se conserva el idioma del turno anterior en vez del de la interfaz.
+        return getattr(self, "_last_turn_lang", None) or self.current_language
 
     def clear_conversation_memory(self) -> None:
         """
@@ -10843,11 +12565,23 @@ class Orchestrator:
         disco, no en RAM— seguía viviendo y contaminando el turno
         "nuevo".
         """
+        # MEMORIA POR CONVERSACION (18 nov 2026): ya no se borran los turnos. La conversacion
+        # nueva recibe un id propio, asi no ve los mensajes de las otras; esos quedan guardados
+        # en su conversacion. Lo que no debe pasar de una a otra (cache, busquedas, codigo
+        # recordado) si se limpia. SOVNODE_SESSION_MEMORY=0 vuelve al borrado total de antes.
         try:
-            self.memory_graph.clear()
-            logger.info("Historial de conversación (MemoryGraph) vaciado — nueva sesión iniciada.")
+            if os.environ.get("SOVNODE_SESSION_MEMORY", "1") == "0":
+                self.memory_graph.clear()
+            else:
+                self.memory_graph.session_id = "s_" + uuid.uuid4().hex[:12]
+                self.memory_graph.clear_volatile()
+            logger.info("Nueva conversación: memoria de corto plazo aislada.")
         except Exception as exc:
-            logger.warning("No se pudo vaciar MemoryGraph al iniciar nueva conversación: %s", exc)
+            logger.warning("No se pudo aislar la memoria al iniciar nueva conversación: %s", exc)
+        for _attr in ("_last_generated_code_text", "_last_pasted_code_text"):
+            if hasattr(self, _attr):
+                with contextlib.suppress(Exception):
+                    setattr(self, _attr, "")
 
         if hasattr(self, "vector_rag") and self.vector_rag is not None:
             try:
@@ -10858,6 +12592,69 @@ class Orchestrator:
                 logger.warning(
                     "No se pudo reiniciar el índice vectorial al iniciar nueva conversación: %s", exc
                 )
+
+    def set_conversation_session(self, session_id: str) -> None:
+        """La interfaz avisa qué conversación (pestaña) está activa: los turnos se leen y se
+        guardan solo en esa. Volver a una pestaña recupera su memoria."""
+        if session_id and os.environ.get("SOVNODE_SESSION_MEMORY", "1") != "0":
+            if getattr(self.memory_graph, "session_id", None) != session_id:
+                self.memory_graph.session_id = str(session_id)
+                for _attr in ("_last_generated_code_text", "_last_pasted_code_text"):
+                    if hasattr(self, _attr):
+                        with contextlib.suppress(Exception):
+                            setattr(self, _attr, "")
+
+    # ---- MEMORIA GENERAL: "recuerda ..." -----------------------------------
+    _REMEMBER_RE = re.compile(
+        r"^\s*(?:por\s+favor\s*,?\s*)?(?:recuerda|recu[eé]rdame|acu[eé]rdate(?:\s+de)?|"
+        r"guarda\s+en\s+(?:tu\s+|la\s+)?memoria|no\s+olvides|remember)\b[\s,:]*(.*)$",
+        re.I | re.S,
+    )
+    _FORGET_ALL_RE = re.compile(
+        r"^\s*(?:olvida|borra)\s+(?:todo\s+)?(?:lo\s+que\s+te\s+ped[ií]\s+recordar|tu\s+memoria\s+general|la\s+memoria\s+general)",
+        re.I,
+    )
+    _REFERS_TO_CHAT_RE = re.compile(
+        r"^(?:esto|eso|todo\s+esto|todo\s+eso|lo\s+que\s+hablamos|esto\s+que\s+hablamos|"
+        r"esta\s+conversaci[oó]n|lo\s+de\s+(?:esta|la)\s+conversaci[oó]n|this|this\s+conversation)\b",
+        re.I,
+    )
+
+    def _handle_global_memory_request(self, user_input: str, lang: str) -> Optional[str]:
+        """Si el pedido es "recuerda ..." guarda en la memoria general y devuelve una nota
+        para el modelo; si es "olvida lo que te pedi recordar" la vacia. Si no, None."""
+        txt = (user_input or "").strip()
+        if self._FORGET_ALL_RE.match(txt):
+            n = self.memory_graph.clear_global_memories()
+            return f"[NOTA DEL SISTEMA: se borro la memoria general ({n} elementos). Confirmalo al usuario en una frase.]"
+        m = self._REMEMBER_RE.match(txt)
+        if not m:
+            return None
+        rest = (m.group(1) or "").strip()
+        rest = re.sub(r"^(?:que|esto:|that)\s+", "", rest, flags=re.I).strip()
+        to_save = rest
+        if not rest or self._REFERS_TO_CHAT_RE.match(rest):
+            # "recuerda esto que hablamos": se guarda un resumen corto de ESTA conversacion.
+            hist = self.memory_graph.get_recent_history(limit=16)
+            convo = "\n".join(h[:600] for h in hist)[-7000:]
+            summary = ""
+            if convo.strip():
+                with contextlib.suppress(Exception):
+                    out = self._call_llm_raw(
+                        "Resume en 3 a 6 lineas cortas, empezando cada una con '- ', los datos, "
+                        "decisiones y preferencias importantes de esta conversacion para recordarlos "
+                        "en conversaciones futuras. Solo lo que se dijo, sin inventar. Nada mas.\n\n" + convo,
+                        lang_override=lang, num_predict_override=400,
+                    )
+                    summary = (out[0] if isinstance(out, tuple) else str(out)).strip()
+            if not summary or summary.startswith("[ERROR"):
+                summary = " | ".join(h[:200] for h in hist[-6:])
+            fecha = time.strftime("%Y-%m-%d")
+            to_save = f"Conversacion del {fecha}: {summary}"
+        self.memory_graph.add_global_memory(to_save)
+        return ("[NOTA DEL SISTEMA: se guardo en la memoria general (disponible en todas las "
+                f"conversaciones): \"{to_save[:600]}\". Confirmale al usuario en una o dos frases "
+                "que lo vas a recordar en todas las conversaciones.]")
 
     def save_vector_indices(self) -> Dict[str, bool]:
         """
@@ -10972,7 +12769,7 @@ class Orchestrator:
             "[CALIBRACIÓN — NO INVENTES CONEXIONES]: cuando desarrollar un "
             "punto de arriba te lleve a afirmar que un concepto se "
             "relaciona con otro, se puede reescribir como otro, o es un "
-            "caso particular de otro, hacé esa afirmación SOLO si estás "
+            "caso particular de otro, haz esa afirmación SOLO si estás "
             "seguro de que es matemática o físicamente correcta. Si no "
             "estás seguro, preferí omitir la conexión por completo, o "
             "presentarla explícitamente como una analogía suelta ('esto se "
@@ -11192,6 +12989,7 @@ class Orchestrator:
 
         self.dynamic_tool_engine = DynamicToolEngine(self)
         self.memory_graph = MemoryGraph("sovnode_memory.db")
+        self.conversation_memory = ConversationMemory(self.memory_graph)
         self._rag_persist_dir = self.memory_graph.db_path.resolve().parent
         self._workspace_rag_path = str(self._rag_persist_dir / "workspace_vector_index")
         self._longterm_rag_path = str(self._rag_persist_dir / "longterm_vector_index")
@@ -11307,6 +13105,8 @@ class Orchestrator:
         self.cloud_provider: str = self.CLOUD_PROVIDER_ANTHROPIC
         self.cloud_api_key: Optional[str] = None
         self.cloud_model_id: str = self.CLOUD_DEFAULT_MODEL
+        self.small_model_enabled: bool = False  # opt-in desde Ajustes
+        self.small_model_id: str = self.SMALL_MODEL_DEFAULT
         self.cloud_output_budget_cents: int = 1
         self.cloud_usage_totals: Dict[str, float] = {
             "input_tokens": 0.0,
@@ -11428,7 +13228,7 @@ class Orchestrator:
             os.getenv("SEMANTIC_CACHE_TTL_SECONDS", str(7 * 24 * 3600))
         )
         self.semantic_cache_enabled = (
-            os.getenv("SEMANTIC_CACHE_ENABLED", "1").strip() != "0"
+            os.getenv("SEMANTIC_CACHE_ENABLED", "0").strip() == "1"   # APAGADA por defecto (29-nov): servia respuestas viejas sin tocar el modelo ni el archivo; para volver a prenderla: SEMANTIC_CACHE_ENABLED=1
         )
         self._last_embedding_mode: Optional[str] = None
         self._embedding_fallback_warned = False
@@ -11622,12 +13422,12 @@ class Orchestrator:
             "\n\n[AVISO — HERRAMIENTAS DE ARCHIVOS LOCALES DISPONIBLES]: este "
             "pedido parece ser sobre el código o contenido de un archivo o carpeta "
             "EXISTENTE (posiblemente el workspace actual del usuario) — no sobre "
-            "escribir código nuevo desde cero. SÍ tenés acceso real al sistema de "
+            "escribir código nuevo desde cero. SÍ tienes acceso real al sistema de "
             "archivos local mediante las herramientas listadas arriba (`read_file`, "
-            "`list_dir`). NUNCA digas que no tenés acceso a archivos locales, que no "
-            "sabés dónde está ubicado el archivo, ni le digas al usuario que lo lea "
+            "`list_dir`). NUNCA digas que no tienes acceso a archivos locales, que no "
+            "sabes dónde está ubicado el archivo, ni le digas al usuario que lo lea "
             "él mismo con un comando de terminal — simplemente llamá a la "
-            "herramienta. Si no sabés la ruta exacta, llamá primero a `list_dir` "
+            "herramienta. Si no sabes la ruta exacta, llamá primero a `list_dir` "
             "(path=\".\" lista la raíz del workspace actual) para encontrarla, y "
             "después a `read_file` con esa ruta. Nunca inventes ni parafrasees de "
             "memoria el contenido de un archivo cuando la llamada real a la "
@@ -12039,6 +13839,17 @@ class Orchestrator:
         """
         if not mod_is_modify or not existing_content:
             return False
+        # 22 nov: si reescribir el archivo (con crecimiento ~2x) NO cabe en el techo de salida, un write_file se
+        # corta a la mitad y se paga sin guardar nada (medido: Opus, $0.11 perdidos). En ese caso se quita
+        # write_file aunque el pedido suene a 'reescribe todo': edit_file por partes siempre cabe.
+        if (os.environ.get("SOVNODE_SUPPRESS_BIG_REWRITE", "1") != "0"
+                and getattr(self, "cloud_backend_enabled", False) and getattr(self, "cloud_api_key", None)):
+            try:
+                _est = math.ceil(len(existing_content) / 3.3 * 2.0)
+                if _est > self._effective_codegen_num_predict(existing_content, for_edit_file=False):
+                    return True
+            except Exception:
+                pass
         if self._FULL_REWRITE_SIGNAL_RE.search(user_input or ""):
             return False
         return True
@@ -12198,7 +14009,718 @@ class Orchestrator:
         return bool(
             self._EXISTING_FILE_REFERENCE_RE.search(text)
             or self._WS_FILE_EXT_RE.search(text)
+            or self._is_project_edit_request(text)
+            or self._is_code_object_edit_request(text)
+            or self._is_behavior_complaint(text)
         )
+
+    # MEDIDO (benchmark multi-archivo 2026-11-17, tarea "ciego"): "en mi proyecto el total sale mal con
+    # cupon, encuentra el error y corrigelo" (sin nombrar archivo) se contestaba solo en el chat: el
+    # diagnostico era correcto pero NO se aplicaba al archivo. Un verbo de modificar + una referencia al
+    # proyecto, con archivos en el workspace, es un pedido de edicion de archivos.
+    _PROJECT_REFERENCE_RE: Pattern[str] = re.compile(
+        r"\b(?:mi|el|este|nuestro|todo\s+el|my|the|this|our|whole|entire)\s+"
+        r"(?:proyecto|c[oó]digo|programa|aplicaci[oó]n|repositorio|repo|project|codebase|code|program|app)\b",
+        re.IGNORECASE,
+    )
+    _MULTI_TARGET_RE: Pattern[str] = re.compile(
+        r"\b(?:todo\s+el\s+(?:proyecto|c[oó]digo|repositorio|repo)|"
+        r"todos?\s+los\s+(?:archivos|ficheros|usos|lugares|m[oó]dulos|sitios)|en\s+todas?\s+partes|"
+        r"todas?\s+las\s+(?:referencias|apariciones|llamadas)|across\s+the\s+(?:project|codebase)|"
+        r"all\s+(?:files|usages|references|occurrences)|everywhere|whole\s+project|entire\s+(?:project|codebase))\b",
+        re.IGNORECASE,
+    )
+
+    def _workspace_has_code_files(self) -> bool:
+        try:
+            root = self.tools.sandbox.root_dir
+            return any(
+                f.suffix.lower() in (".py", ".js", ".ts", ".html", ".css", ".java", ".c", ".cpp", ".cs", ".go", ".rs", ".lua", ".json", ".md", ".txt")
+                for f in root.iterdir() if f.is_file()
+            )
+        except Exception:
+            return False
+
+    def _auto_read_project_files(self, tool_call: Dict[str, Any]) -> Tuple[str, int]:
+        """Contenido de los archivos de codigo de la RAIZ del workspace (hasta 8 archivos, 12k chars c/u, 30k en total).
+        Devuelve (texto, cantidad). Solo para pedidos que abarcan varios archivos. Nunca lanza."""
+        try:
+            sub = str((tool_call.get("parameters", {}) or {}).get("path") or ".").strip()
+            if sub not in (".", "", "./"):
+                return "", 0
+            root = self.tools.sandbox.root_dir
+            exts = (".py", ".js", ".ts", ".html", ".css", ".java", ".c", ".cpp", ".cs", ".go", ".rs", ".lua")
+            files = sorted(f for f in root.iterdir() if f.is_file() and f.suffix.lower() in exts and not f.name.startswith("."))
+            out, total, n = [], 0, 0
+            for f in files[:8]:
+                txt = self._read_workspace_file(f.name) or ""
+                if not txt or len(txt) > 12000 or total + len(txt) > 30000:
+                    continue
+                out.append(f"--- {f.name} ---\n{txt}")
+                total += len(txt)
+                n += 1
+            if not n:
+                return "", 0
+            head = (
+                f"[Lectura automatica de {n} archivo(s) del proyecto. Este pedido abarca VARIOS archivos: antes de dar el "
+                "trabajo por terminado, edita CADA archivo donde aparezca lo que hay que cambiar (un edit_file por archivo, o "
+                "'edits' con varios cambios del mismo archivo). No afirmes haber cambiado un archivo que no editaste.]"
+            )
+            return head + "\n\n" + "\n\n".join(out), n
+        except Exception:
+            return "", 0
+
+    # Captura 20 nov 2026: "se mueve muy rapido" (sin nombrar archivo) con un juego en el espacio de trabajo se contesto
+    # como charla ("necesito saber que se mueve"): no se activaban las herramientas de archivos, asi que el modelo ni
+    # podia mirar el codigo. Una QUEJA sobre el comportamiento de algo + codigo en el workspace es un pedido de arreglo.
+    _BEHAVIOR_COMPLAINT_RE: Pattern[str] = re.compile(
+        r"\b(?:se\s+(?:mueve|ve|ven|traba|congela|cae|rompe|cuelga)|va|van|anda|andan|corre|salta|saltan|sale|salen)\b"
+        r"[^.!?\n]{0,30}\b(?:muy\s+(?:r[aá]pid|lent|mal)\w*|demasiado\s+\w+|mal\b|raro\b)|"
+        r"\bno\s+(?:funciona|aparece\w*|se\s+(?:ve|mueve|dibuja|muestra)|responde|pasa\s+nada|hace\s+nada)\b|"
+        r"\b(?:est[aá]\s+roto|se\s+rompi[oó]|tiene\s+un\s+bug|da\s+error)\b|"
+        r"\b(?:moves?|runs?|goes)\s+(?:way\s+)?too\s+(?:fast|slow)\b|\b(?:doesn'?t|does\s+not|isn'?t)\s+(?:work|show|move)\w*\b",
+        re.IGNORECASE,
+    )
+
+    def _resolver_continuacion(self, user_input: str, lang: str = "Spanish"):
+        """CONTINUIDAD: un mensaje corto como "usa estos datos", "si", "hazlo mas oscuro" solo se entiende con lo que se hablo antes.
+        Una llamada minima (Haiku, ~400 tokens, menos de una centesima de centavo) lee la conversacion reciente y, SI el mensaje continua
+        la tarea anterior, lo reescribe como un pedido completo y autonomo. Sin reglas de palabras. Devuelve (nuevo_texto, nota) o (None, "").
+        Nunca lanza; cualquier duda o error = no se toca nada. SOVNODE_CONTINUIDAD=0 lo apaga."""
+        try:
+            if os.environ.get("SOVNODE_CONTINUIDAD", "1") == "0":
+                return None, ""
+            if not (getattr(self, "cloud_backend_enabled", False) and str(getattr(self, "cloud_provider", "")).lower() == "anthropic"):
+                return None, ""
+            i = self._pos_adjunto(user_input)
+            texto = (user_input if i < 0 else user_input[:i]).strip()
+            resto = "" if i < 0 else user_input[i:]
+            if not texto or len(texto) > 240 or "```" in texto:
+                return None, ""
+            prev = self._conversation_snippet(1800)
+            if not prev.strip():
+                return None, ""
+            adj = re.findall(r"\[ARCHIVO ADJUNTO: ([^\]]+)\]", resto)
+            en = lang == "English"
+            prompt = (
+                "Conversacion reciente (lo mas nuevo al final; la ultima linea puede repetir el mensaje nuevo, ignorala):\n" + prev +
+                "\n\nMENSAJE NUEVO DEL USUARIO: " + texto + ("\nARCHIVOS ADJUNTOS EN ESTE MENSAJE: " + ", ".join(adj) if adj else "") +
+                "\n\nDecide si el mensaje nuevo CONTINUA o COMPLETA la tarea de antes: responde una pregunta del asistente, aporta los datos que faltaban, "
+                "pide un ajuste, o confirma (si, dale, hazlo). Si es asi, escribe el pedido COMPLETO y autonomo, con las palabras del usuario y la tarea anterior, "
+                "en el mismo idioma del usuario, sin inventar detalles ni agregar funciones; si hay archivos adjuntos, di que use el contenido del archivo adjunto. "
+                "Si el mensaje es un pedido nuevo e independiente, una pregunta sin relacion o simple charla, NO lo reescribas. "
+                "Marca ajuste=true si el mensaje pide CAMBIAR algo de lo que el asistente YA HIZO (un archivo o pagina ya creada: nombre, color, numero, textos, agregar o quitar algo); "
+                "ajuste=false si responde una pregunta, da datos que faltaban para algo que aun no se hizo, o confirma. "
+                'Responde SOLO este JSON: {"continua": true|false, "ajuste": true|false, "pedido": "..."} (pedido vacio si continua es false).'
+            )
+            self._no_tools_once = True
+            self._lexical_guard._passthrough = True
+            try:
+                txt, _e, _d = self._call_llm_raw(prompt, target_model=getattr(self, "SMALL_MODEL_DEFAULT", "claude-haiku-5-5"), lang_override=lang,
+                                                 system_override="Eres un clasificador de continuidad de conversaciones. Respondes solo JSON valido.",
+                                                 num_predict_override=400, perf_label="Continuidad")
+            finally:
+                self._no_tools_once = False
+                self._lexical_guard._passthrough = False
+            m = re.search(r"\{.*\}", str(txt), re.S)
+            d = json.loads(m.group(0)) if m else {}
+            ped = str(d.get("pedido") or "").strip()
+            if d.get("continua") is True and d.get("ajuste") is True and os.environ.get("SOVNODE_AJUSTE_EDITA", "1") != "0":
+                # 1-dic: "cambia el nombre por X" se reescribia como "Haz una pagina web para X..." y se CREABA otra pagina desde cero.
+                # Un ajuste se deja con las palabras del usuario y se marca: el carril lo manda a EDITAR el ultimo archivo.
+                self._turno_ajuste = True
+                self._turno_ajuste_ctx = ped[:700]
+                return None, ("[CONTINUIDAD] '%s' ajusta lo que ya se hizo: se edita el ultimo archivo (no se crea otro)" % texto[:60])
+            if d.get("continua") is True and 12 <= len(ped) <= 700:
+                return (ped + resto), ("[CONTINUIDAD] interpreto '%s' como: %s" % (texto[:60], ped[:220]))
+            return None, ""
+        except Exception:
+            return None, ""
+
+    @staticmethod
+    def _pos_adjunto(s: str) -> int:
+        """Posicion donde empieza el bloque de adjunto: tras el texto del usuario (\n\n[ARCHIVO ADJUNTO:) o al inicio si no escribio nada. -1 si no hay."""
+        if s.startswith("[ARCHIVO ADJUNTO:"):
+            return 0
+        return s.find("\n\n[ARCHIVO ADJUNTO:")
+
+    def _es_pagina_web_modelo(self, texto: str, lang: str = "Spanish"):
+        """CLASIFICADOR: una llamada minima (Haiku, ~100 tokens, ~0.006 centavos) decide si el pedido es crear una pagina/sitio web (HTML).
+        Se usa solo cuando las reglas de palabras (es_pedido_web) NO la reconocieron: el modelo entiende redacciones que las reglas no ven.
+        Devuelve (True/False/None, motivo); None = no se pudo decidir (sin nube, error, apagado) y no cambia nada. Nunca lanza.
+        SOVNODE_CLASIF_WEB=0 lo apaga."""
+        try:
+            if os.environ.get("SOVNODE_CLASIF_WEB", "1") == "0":
+                return None, ""
+            if not (getattr(self, "cloud_backend_enabled", False) and str(getattr(self, "cloud_provider", "")).lower() == "anthropic"):
+                return None, ""
+            t = (texto or "").strip()[:600]
+            if not t:
+                return None, ""
+            prompt = ("Pedido del usuario: " + t + "\n\n"
+                      "¿El usuario quiere que se CREE una pagina web, sitio web, landing, portafolio, tienda online o aplicacion web (HTML que se abre en el navegador)? "
+                      "Responde false si pide un script, un programa de escritorio, un juego en otro lenguaje (Python, Java, Lua...), un bot, un documento (Word, PDF, Excel), "
+                      "una explicacion o cualquier cosa que no sea una pagina web. "
+                      'Responde SOLO este JSON: {"web": true|false, "motivo": "maximo 12 palabras"}')
+            self._no_tools_once = True
+            self._lexical_guard._passthrough = True
+            try:
+                txt, _e, _d = self._call_llm_raw(prompt, target_model=getattr(self, "SMALL_MODEL_DEFAULT", "claude-haiku-5-5"), lang_override=lang,
+                                                 system_override="Eres un clasificador de pedidos. Respondes solo JSON valido.",
+                                                 num_predict_override=80, perf_label="ClasifWeb")
+            finally:
+                self._no_tools_once = False
+                self._lexical_guard._passthrough = False
+            m = re.search(r"\{.*\}", str(txt), re.S)
+            d = json.loads(m.group(0)) if m else {}
+            if d.get("web") is True:
+                return True, str(d.get("motivo") or "")[:80]
+            if d.get("web") is False:
+                return False, str(d.get("motivo") or "")[:80]
+            return None, ""
+        except Exception:
+            return None, ""
+
+    def _resumir_adjunto(self, adjunto: str, pedido: str, lang: str = "Spanish", log_cb=None):
+        """RESUMEN DE DATOS: un documento adjunto largo (.md/.txt/.rst) llega recortado a los primeros ~24.000 caracteres. Una llamada de Haiku
+        lee el documento COMPLETO (o hasta SOVNODE_RESUMEN_MAX_CHARS) y devuelve solo los datos utiles para el pedido, con las cifras tal cual.
+        El modelo grande recibe ese resumen en vez del recorte. Devuelve el bloque nuevo de adjunto o None (sin cambios). Nunca lanza.
+        SOVNODE_RESUMEN_ADJ=0 lo apaga; SOVNODE_RESUMEN_MIN (12000) = largo minimo para usarlo."""
+        try:
+            if os.environ.get("SOVNODE_RESUMEN_ADJ", "1") == "0":
+                return None
+            if not (getattr(self, "cloud_backend_enabled", False) and str(getattr(self, "cloud_provider", "")).lower() == "anthropic"):
+                return None
+            nombres = re.findall(r"\[ARCHIVO ADJUNTO: ([^\]]+)\]", adjunto)
+            if len(nombres) != 1:
+                return None
+            nombre = nombres[0].strip()
+            if not nombre.lower().endswith((".md", ".txt", ".rst")):   # el codigo y los datos tabulares no se resumen: se pierde precision
+                return None
+            completo = (getattr(self, "_adjuntos_completos", None) or {}).get(nombre)
+            texto = completo if completo else adjunto.split("]", 1)[-1]
+            n_total = len(texto)
+            if n_total < int(os.environ.get("SOVNODE_RESUMEN_MIN", "12000")):
+                return None
+            tope = int(os.environ.get("SOVNODE_RESUMEN_MAX_CHARS", "120000"))
+            leido = texto[:tope]
+            prompt = ("PEDIDO DEL USUARIO: " + pedido.strip()[:500] + "\n\nDOCUMENTO ('" + nombre + "', " + str(n_total) + " caracteres" +
+                      ("; se muestran los primeros %d" % len(leido) if len(leido) < n_total else "") + "):\n" + leido +
+                      "\n\nExtrae del documento SOLO los datos que sirven para hacer lo que pide el usuario: que es, para quien, nombres reales de funciones o partes, "
+                      "cifras y resultados EXACTOS (copia los numeros tal cual, con su contexto y sus advertencias), versiones, licencia, limites, y todo lo que el pedido necesite. "
+                      "No inventes nada ni agregues lo que no este escrito. Si algo que el pedido necesitaria NO aparece (por ejemplo precios, contacto, sistemas operativos), "
+                      "escribe al final una linea 'NO ESTA EN EL DOCUMENTO: ...'. Formato: lista corta por temas, maximo 1200 palabras, sin introduccion.")
+            self._no_tools_once = True
+            self._lexical_guard._passthrough = True
+            try:
+                res, _e, _d = self._call_llm_raw(prompt, target_model=getattr(self, "SMALL_MODEL_DEFAULT", "claude-haiku-5-5"), lang_override=lang,
+                                                 system_override="Extraes datos de documentos con precision, sin inventar nada. Respondes solo con la lista de datos.",
+                                                 num_predict_override=3000, log_cb=log_cb, perf_label="ResumenAdjunto")
+            finally:
+                self._no_tools_once = False
+                self._lexical_guard._passthrough = False
+            res = str(res or "").strip()
+            if res.startswith("[ERROR") or len(res) < 200:
+                return None
+            if log_cb:
+                log_cb("[RESUMEN] '%s': %d car. en total%s -> datos utiles de %d car.; el modelo grande recibe esto en vez de %d car. recortados" % (
+                    nombre, n_total, (" (leidos %d)" % len(leido)) if len(leido) < n_total else "", len(res), len(adjunto)))
+            return ("\n\n[DATOS DEL ARCHIVO ADJUNTO '" + nombre + "': resumen hecho a partir del documento completo (" + str(n_total) + " caracteres). "
+                    "Usa SOLO estos datos para el contenido; lo que no aparezca aqui, no lo inventes: omite esa parte o dejala marcada como pendiente.]\n" + res)
+        except Exception:
+            return None
+
+    _SPRITES_JUEGO_RE = re.compile(
+        r"juego|game|plataform|platformer|personaje|sprite|nivel|arcade|pelea|peleas|fighter|shooter|runner|\brpg\b|metroidvania|"
+        r"jugable|jugar|\bplay\b|aventura|beat.?em|mario|sonic|megaman|animacion|animalo|animarlo|animala|character")
+
+    @classmethod
+    def _es_pedido_con_sprites(cls, texto: str) -> bool:
+        """Pedido de juego (o de usar el personaje/sprites) en palabras sencillas. Solo minusculas y sin tildes: sin correccion de vocabulario,
+        que podria cambiar palabras como 'plataformero'."""
+        import unicodedata as _ud
+        t = "".join(c for c in _ud.normalize("NFD", str(texto or "")) if _ud.category(c) != "Mn").lower()
+        return bool(cls._SPRITES_JUEGO_RE.search(t))
+
+    def _rutas_para_sprites(self, user_input: str, image_path, extras):
+        """Imagenes a revisar como hoja de sprites en este turno: las adjuntas ahora, o (si no hay) las del turno anterior cuando el texto habla
+        del personaje/sprites/imagen. Recuerda las de este turno para el siguiente. Devuelve lista o None."""
+        if image_path:
+            self._ultima_imagen_turno = [str(image_path)] + [str(x) for x in (extras or []) if x]
+            return list(self._ultima_imagen_turno)
+        prev = getattr(self, "_ultima_imagen_turno", None)
+        if not prev or not os.path.isfile(prev[0]):
+            return None
+        i = self._pos_adjunto(user_input)
+        import unicodedata as _ud
+        t = "".join(c for c in _ud.normalize("NFD", str(user_input if i < 0 else user_input[:i])) if _ud.category(c) != "Mn").lower()
+        if re.search(r"sprite|personaje|hoja|character|imagen|dibujo|ese mono|ese muneco", t):
+            return list(prev)
+        return None
+
+    def _llamar_selector_plugins(self, lang: str = "Spanish"):
+        """4-dic: funcion para que plugins_sov elija la skill con UNA llamada corta a Haiku (~1-8k tokens de descripciones,
+        menos de 0,1 centavos). None si no hay nube de Anthropic: entonces elige por palabras."""
+        if not (getattr(self, "cloud_backend_enabled", False) and str(getattr(self, "cloud_provider", "")).lower() == "anthropic"):
+            return None
+        if os.environ.get("SOVNODE_PLUGINS_MODELO", "1") == "0":
+            return None
+
+        def _llamar(prompt: str) -> str:
+            self._no_tools_once = True
+            self._lexical_guard._passthrough = True
+            try:
+                txt, _e, _d = self._call_llm_raw(prompt, target_model=getattr(self, "SMALL_MODEL_DEFAULT", "claude-haiku-5-5"), lang_override=lang,
+                                                 system_override="Eliges que skills sirven para un pedido. Respondes solo JSON valido.",
+                                                 num_predict_override=60, perf_label="ElegirSkill")
+            finally:
+                self._no_tools_once = False
+                self._lexical_guard._passthrough = False
+            return str(txt or "")
+        return _llamar
+
+    @staticmethod
+    def _plugin_activo(pid: str) -> bool:
+        """Interruptor de la pantalla Plugins para las capacidades incluidas. Si falla el sistema de plugins, queda ENCENDIDO (como antes)."""
+        try:
+            import plugins_sov as _P
+            return bool(_P.activo(pid, True))
+        except Exception:
+            return True
+
+    @classmethod
+    def _usa_kit_plataformas(cls, texto: str) -> bool:
+        """Juego con sprites del usuario -> kit de plataformas (HTML), salvo que pida Python/otro motor u otro genero claro. SOVNODE_KIT_PLATAFORMAS=0 lo apaga."""
+        if os.environ.get("SOVNODE_KIT_PLATAFORMAS", "1") == "0":
+            return False
+        if not cls._plugin_activo("plataformas"):   # 4-dic: interruptor desde la pantalla Plugins
+            return False
+        import unicodedata as _ud
+        t = "".join(c for c in _ud.normalize("NFD", str(texto or "")) if _ud.category(c) != "Mn").lower()
+        if re.search(r"python|pygame|\.py\b|godot|unity|unreal|roblox|lua|java\b(?!script)|c\+\+|c#", t):
+            return False
+        if re.search(r"plataform|platformer|mario|sonic|megaman|metroidvania|saltar|salta|niveles?\b|side.?scroll", t):
+            return True
+        if re.search(r"pelea|peleas|fighter|lucha|shooter|disparo|nave|carrera|carreras|racing|puzzle|rompecabezas|rpg|tactico|estrategia|tower|runner|infinito|top.?down|vista desde arriba|cartas|memoria", t):
+            return False
+        return True   # "hazme un juego con este personaje": plataformas es lo mas comun con una hoja de personaje
+
+    def _animaciones_kit(self, carpeta: str, man: dict, rel: str, lang: str, log_cb=None) -> dict:
+        """Que cuadros usar para cada animacion del kit (quieto, caminar, correr, saltar, caer, herido, victoria): UNA llamada de vision sobre la hoja
+        de contacto que responde JSON. Si falla, se usan las 2 primeras filas (quieto = fila 1, correr = fila 2) y el modelo puede corregir."""
+        nums = [int(sp["archivo"].split("_")[-1].split(".")[0]) for sp in man["sprites"]]
+        ruta = lambda n: "%s/sprite_%02d.png" % (rel, n)
+        res = {}
+        with contextlib.suppress(Exception):
+            with open(os.path.join(carpeta, "_contacto.png"), "rb") as fh:
+                b64 = base64.b64encode(fh.read()).decode("ascii")
+            pr = ("Hoja de sprites de UN personaje, ya recortada: cada numero es un cuadro (sprite_NN.png) y cada fila F1, F2... es una fila de la hoja "
+                  "original. Un juego de plataformas necesita estas animaciones. Elige los numeros para cada una mirando la POSE (no adivines por el orden):\n"
+                  "- quieto: parado respirando (4-8 cuadros parecidos, de pie, sin moverse)\n- caminar: pasos tranquilos\n- correr: zancadas largas, cuerpo inclinado\n"
+                  "- saltar: 1-2 cuadros en el AIRE subiendo (piernas encogidas o brazos arriba)\n- caer: 1-2 cuadros en el aire bajando\n"
+                  "- herido: 1-2 cuadros recibiendo un golpe (NO tirado en el suelo)\n- victoria: 1-3 cuadros celebrando\n"
+                  "Si no hay, deja la lista vacia. Responde SOLO JSON: {\"quieto\":[..],\"caminar\":[..],\"correr\":[..],\"saltar\":[..],\"caer\":[..],\"herido\":[..],\"victoria\":[..]}")
+            self._no_tools_once = True
+            self._lexical_guard._passthrough = True
+            try:
+                d, _e, _dd = self._call_llm_raw(pr, target_model=getattr(self, "SMALL_MODEL_DEFAULT", "claude-haiku-5-5"), lang_override=lang,
+                                                images=[b64], system_override="Analizas hojas de sprites. Respondes solo JSON valido.",
+                                                num_predict_override=300, log_cb=log_cb, perf_label="VisionSprites")
+            finally:
+                self._no_tools_once = False
+                self._lexical_guard._passthrough = False
+            m = re.search(r"\{.*\}", str(d or ""), re.S)
+            if m:
+                crudo = json.loads(m.group(0))
+                for k in ("quieto", "caminar", "correr", "saltar", "caer", "herido", "victoria"):
+                    v = [int(x) for x in (crudo.get(k) or []) if str(x).isdigit() and int(x) in nums]
+                    if v:
+                        res[k] = [ruta(x) for x in v[:12]]
+        if not res.get("quieto"):   # respaldo: fila 1 = quieto, fila 2 = correr
+            f1 = [int(sp["archivo"].split("_")[-1].split(".")[0]) for sp in man["sprites"] if sp["fila"] == 1][:6]
+            f2 = [int(sp["archivo"].split("_")[-1].split(".")[0]) for sp in man["sprites"] if sp["fila"] == 2][:8]
+            res.setdefault("quieto", [ruta(x) for x in f1])
+            if f2:
+                res.setdefault("correr", [ruta(x) for x in f2])
+        if log_cb:
+            with contextlib.suppress(Exception):
+                log_cb("[SPRITES] animaciones elegidas: " + "; ".join("%s %s" % (k, ",".join(x.split("_")[-1][:2] for x in v)) for k, v in res.items()))
+        return res
+
+    @staticmethod
+    def _guia_kit_plataformas(rel: str, anim: dict) -> str:
+        return (
+            "SovNode YA dejo en la carpeta un KIT DE PLATAFORMAS probado (sn_plataformas.js) y los sprites del usuario recortados en " + rel + "/. "
+            "El kit hace TODO el motor: fisica, colisiones por bloques, hitbox calculada del sprite, escala, camara, escenario dibujado (pasto, ladrillos, "
+            "pinchos, enemigos, monedas, bandera, fondos con profundidad), particulas, sonidos, pantallas de inicio/fin y controles de teclado y tactiles. "
+            "NO escribas nada de eso. Escribe UN archivo .html (nombre corto, p. ej. plataformas.html) EXACTAMENTE con esta forma:\n"
+            "<!doctype html><html lang=\"es\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>NOMBRE</title>"
+            "<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0f1324}</style></head><body>\n"
+            "<div id=\"juego\"></div>\n<script src=\"" + rel + "/sprites.js\"></script>\n<script src=\"sn_plataformas.js\"></script>\n"
+            "<script>SNPlataformas.iniciar({ contenedor: '#juego', tema: 'pradera', mapa: [ ... ], personaje: { animaciones: ANIM, alto: 1.8 }, vidas: 3, "
+            "textos: { titulo: '...', instrucciones: '...' } });</script>\n</body></html>\n"
+            "ANIM (copialo tal cual; lo eligio una vision automatica sobre la hoja y puede equivocarse): " + json.dumps(anim, ensure_ascii=False) + "\n"
+            "TU TRABAJO es el NIVEL: el array mapa (una cadena por fila, TODAS del mismo largo), el tema y los textos. Leyenda: '#' tierra  'B' ladrillo  "
+            "'=' plataforma de paso  '^' pinchos  'o' moneda  '?' bloque sorpresa  'e' enemigo  'P' inicio  'F' bandera (meta)  '.' vacio.\n"
+            "Reglas para que sea jugable (el kit no las corrige): 12-14 filas y 90-160 columnas; las 2-3 filas de abajo son suelo '#' con 3-6 huecos de "
+            "2-4 columnas; el salto sube como mucho 3 bloques y avanza 4-5, asi que cada plataforma o escalon esta a 1-3 filas sobre lo de abajo; "
+            "'^' siempre apoyado sobre '#'; cada 'e' sobre suelo con 4+ columnas libres para caminar; 'P' cerca del inicio y 'F' cerca del final, "
+            "ambos con suelo debajo; 20-40 'o' en el aire, alcanzables, en arcos o filas; 3-6 '?' a 3 filas sobre el suelo; sube la dificultad de a poco. "
+            "Temas: pradera | atardecer | noche | cueva | nieve (elige segun el pedido). En el resumen di que el motor es el kit de SovNode.")
+
+    def _sprites_para_juego(self, user_input: str, rutas, lang: str = "Spanish", log_cb=None):
+        """HOJA DE SPRITES + pedido de juego: recorta cada dibujo (sprites.py: quita fondo liso, separa, recorta) a <workspace>/imagenes/hojaN/,
+        pide UNA descripcion corta por vision de que animacion es cada grupo de cuadros (sobre la hoja de contacto numerada) y devuelve el pedido
+        con un bloque de adjunto con las rutas exactas. Solo si la imagen tiene 3+ dibujos separados (si no, sigue el camino normal: foto/logo).
+        Requiere carpeta asignada (las imagenes se guardan ahi). (texto_nuevo, nota) o (None, ""). Nunca lanza."""
+        try:
+            import project_lane as PL
+            import sprites as SP
+            if not self._workspace_tools_are_enabled():
+                return None, ""
+            i = self._pos_adjunto(user_input)
+            texto = (user_input if i < 0 else user_input[:i]).strip()
+            if not self._es_pedido_con_sprites(texto):
+                if log_cb:
+                    log_cb("[SPRITES] la imagen no se recorta: el pedido no parece un juego ('%s')" % texto[:60])
+                return None, ""
+            root = str(self.tools.sandbox.root_dir)
+            bloques, notas, n_hoja = [], [], 1
+            usar_kit = self._usa_kit_plataformas(texto)
+            hojas_kit = []
+            for ruta in [r for r in rutas if r][:3]:
+                while os.path.exists(os.path.join(root, "imagenes", "hoja%d" % n_hoja)):
+                    n_hoja += 1
+                rel = "imagenes/hoja%d" % n_hoja
+                tmp_out = os.path.join(root, "imagenes", "_tmp_hoja")
+                import shutil as _sh
+                with contextlib.suppress(Exception):
+                    _sh.rmtree(tmp_out)
+                man = SP.procesar(str(ruta), tmp_out)
+                if len(man.get("sprites") or []) < 3:   # no es una hoja de sprites: se deja para el camino normal
+                    with contextlib.suppress(Exception):
+                        _sh.rmtree(tmp_out)
+                    continue
+                os.replace(tmp_out, os.path.join(root, "imagenes", "hoja%d" % n_hoja))
+                desc = ""
+                if usar_kit:
+                    anim_kit = self._animaciones_kit(os.path.join(root, rel), man, rel, lang, log_cb)
+                    with open(os.path.join(root, rel, "sprites.js"), "w", encoding="utf-8") as fh:
+                        fh.write("window.SN_SPRITES = Object.assign(window.SN_SPRITES || {}, " + json.dumps(
+                            {rel + "/" + sp["archivo"]: {"ancho": sp["ancho"], "alto": sp["alto"], "pie_x": sp.get("pie_x")} for sp in man["sprites"]}) + ");\n")
+                    hojas_kit.append((rel, anim_kit))
+                    notas.append("%s: %d sprites en %d fila(s), kit de plataformas" % (rel, len(man["sprites"]), man.get("filas", 0)))
+                    n_hoja += 1
+                    continue
+                with contextlib.suppress(Exception):
+                    with open(os.path.join(root, rel, "_contacto.png"), "rb") as fh:
+                        b64 = base64.b64encode(fh.read()).decode("ascii")
+                    pr = ("Es una hoja de sprites YA recortada. Cada fila de la imagen (F1, F2...) es una fila de la hoja original y cada numero es el "
+                          "archivo sprite_NN.png. Para CADA fila escribe UNA linea asi: 'F1: 1-6 quieto; 7-12 golpe', agrupando los cuadros consecutivos "
+                          "que forman una misma animacion o pose (quieto, caminar, correr, saltar, caer, golpe, patada, herido, mareado, agacharse, "
+                          "victoria...). Si no estas seguro, dilo con '?'. Sin introduccion.")
+                    self._no_tools_once = True
+                    self._lexical_guard._passthrough = True
+                    try:
+                        d, _e, _dd = self._call_llm_raw(pr, target_model=getattr(self, "SMALL_MODEL_DEFAULT", "claude-haiku-5-5"), lang_override=lang,
+                                                        images=[b64], system_override="Describes hojas de sprites con precision y brevedad.",
+                                                        num_predict_override=300, log_cb=log_cb, perf_label="VisionSprites")
+                    finally:
+                        self._no_tools_once = False
+                        self._lexical_guard._passthrough = False
+                    d = str(d or "").strip()
+                    if d and not d.startswith("[ERROR"):
+                        desc = d[:900]
+                txt = SP.resumen_para_modelo(man, rel)
+                if desc:
+                    txt += ("\nQUE MUESTRA CADA GRUPO (descripcion automatica por vision; puede equivocarse, numeros = sprite_NN):\n" + desc)
+                bloques.append(txt)
+                notas.append("%s: %d sprites en %d fila(s)" % (rel, len(man["sprites"]), man.get("filas", 0)))
+                n_hoja += 1
+            if hojas_kit:
+                import shutil as _sh2
+                _sh2.copyfile(os.path.join(os.path.dirname(os.path.abspath(__file__)), "kit_juego", "kit_plataformas.js"), os.path.join(root, "sn_plataformas.js"))
+                rel0, anim0 = hojas_kit[0]
+                bloque = ("\n\n[ARCHIVO ADJUNTO: hoja de sprites del usuario + KIT DE PLATAFORMAS]\n```txt\n" + self._guia_kit_plataformas(rel0, anim0) + "\n```")
+                nuevo = texto + bloque + (user_input[i:] if i >= 0 else "")
+                return nuevo, "[SPRITES] recortados en el workspace: %s; el juego usa el kit de plataformas (sn_plataformas.js): el modelo solo escribe el nivel" % "; ".join(notas)
+            if not bloques:
+                return None, ""
+            como = ("\nCOMO USARLOS: en HTML/canvas, const img = new Image(); img.src = 'RUTA'; y drawImage cuando cargue (precarga todas antes de empezar). "
+                    "En pygame: pygame.image.load(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'RUTA')).convert_alpha(). "
+                    "Una animacion = recorrer sus cuadros en orden cada ~100 ms; para mirar al otro lado, voltea la imagen (no hay sprites espejo). "
+                    "Si son chicos, escalalos (x2 o x3) manteniendo la proporcion. Usa estas imagenes para el personaje en vez de dibujar figuras; "
+                    "el escenario y los demas elementos puedes dibujarlos tu.")
+            bloque = ("\n\n[ARCHIVO ADJUNTO: hoja de sprites del usuario]\n```txt\n" + "\n\n".join(bloques) + como + "\n```")
+            nuevo = texto + bloque + (user_input[i:] if i >= 0 else "")
+            return nuevo, "[SPRITES] recortados en el workspace: %s; el pedido sigue al carril de proyecto con esas rutas" % "; ".join(notas)
+        except Exception as e:
+            with contextlib.suppress(Exception):
+                if log_cb:
+                    log_cb("[SPRITES] no se pudo preparar la hoja (%r); camino normal" % (e,))
+            return None, ""
+
+    def _imagen_para_pagina(self, user_input: str, rutas, lang: str = "Spanish", log_cb=None):
+        """Si el mensaje pide crear o cambiar una pagina web y trae imagenes: las copia a <workspace>/imagenes/ (logo.png, fondo.jpg,
+        imagen-2.png...; nunca pisa), las describe con UNA llamada corta de vision y devuelve el pedido con un bloque de adjunto que da
+        al modelo las rutas exactas. (texto_nuevo, nota) o (None, ""). Nunca lanza. SOVNODE_IMAGEN_A_PAGINA=0 lo apaga."""
+        try:
+            import project_lane as PL
+            import shutil as _sh
+            if not self._workspace_tools_are_enabled():
+                return None, ""
+            if not (getattr(self, "cloud_backend_enabled", False) and str(getattr(self, "cloud_provider", "")).lower() == "anthropic"):
+                return None, ""
+            i = self._pos_adjunto(user_input)
+            texto = (user_input if i < 0 else user_input[:i]).strip()
+            nt = PL.normalizar(texto)
+            accion_img = re.search(r"\b(?:pon|ponle|ponla|usa|usala|usalo|agrega|agregale|anade|anadele|cambia|reemplaza|mete|coloca|incluye|add|use|put|replace|set)\w*\b.*\b(?:logo|imagen|foto|fondo|banner|portada|image|photo|background|picture)\b", nt)
+            hay_html = False
+            root = str(self.tools.sandbox.root_dir)
+            with contextlib.suppress(Exception):
+                hay_html = any(f.lower().endswith((".html", ".htm")) for f in os.listdir(root))
+            if not (PL.es_pedido_web(texto) or (accion_img and hay_html)):
+                return None, ""
+            dest = os.path.join(root, "imagenes")
+            os.makedirs(dest, exist_ok=True)
+            guardadas = []
+            for k, ruta in enumerate([r for r in rutas if r][:4]):
+                ext = os.path.splitext(str(ruta))[1].lower()
+                if ext not in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg"):
+                    ext = ".png"
+                if k == 0 and re.search(r"\blogo", nt):
+                    base = "logo"
+                elif k == 0 and re.search(r"\b(?:fondo|portada|banner|background)\b", nt):
+                    base = "fondo"
+                else:
+                    base = "imagen-%d" % (k + 1)
+                nombre, n = base + ext, 2
+                while os.path.exists(os.path.join(dest, nombre)):
+                    nombre, n = "%s-%d%s" % (base, n, ext), n + 1
+                _sh.copyfile(str(ruta), os.path.join(dest, nombre))
+                guardadas.append("imagenes/" + nombre)
+            if not guardadas:
+                return None, ""
+            descr = []
+            with contextlib.suppress(Exception):
+                b64s = []
+                for ruta in [r for r in rutas if r][:4]:
+                    with open(str(ruta), "rb") as fh:
+                        b64s.append(base64.b64encode(fh.read()).decode("ascii"))
+                pr = ("Estas imagenes se van a usar en una pagina web. Para cada una escribe UNA linea 'N) ...' con: que muestra, si es un logo, "
+                      "una foto o una ilustracion, y 2-3 colores dominantes en hex aproximado. Sin introduccion.")
+                self._no_tools_once = True
+                self._lexical_guard._passthrough = True
+                try:
+                    d, _e, _dd = self._call_llm_raw(pr, target_model=getattr(self, "SMALL_MODEL_DEFAULT", "claude-haiku-5-5"), lang_override=lang,
+                                                    images=b64s, system_override="Describes imagenes con precision y brevedad.",
+                                                    num_predict_override=350, log_cb=log_cb, perf_label="VisionBreve")
+                finally:
+                    self._no_tools_once = False
+                    self._lexical_guard._passthrough = False
+                d = str(d or "")
+                if not d.startswith("[ERROR"):
+                    descr = [re.sub(r"^\s*\d+[).:-]\s*", "", x).strip() for x in d.splitlines() if x.strip()]
+            filas = ["- %s: %s" % (g, descr[k] if k < len(descr) else "imagen del usuario") for k, g in enumerate(guardadas)]
+            bloque = ("\n\n[ARCHIVO ADJUNTO: imagenes del usuario]\n```txt\nSovNode guardo las imagenes que adjunto el usuario en el workspace. "
+                      "Usalas en la pagina con ESTAS rutas exactas (relativas al .html) y no inventes otros nombres de imagen:\n" + "\n".join(filas) + "\n```")
+            if i >= 0:
+                nuevo = texto + bloque + user_input[i:]
+            else:
+                nuevo = texto + bloque
+            return nuevo, "[IMAGEN] guardada(s) en el workspace: %s; el pedido sigue al carril de paginas con esas rutas" % ", ".join(guardadas)
+        except Exception:
+            return None, ""
+
+    def _aplicar_pendiente(self, user_input: str, lang: str = "Spanish"):
+        """TAREA PENDIENTE: si el turno anterior termino pidiendo datos ("NECESITO DATOS"), lo que llega ahora (adjunto o texto) son ESOS datos.
+        Con adjunto: se une al pedido original sin llamar al modelo. Solo texto: una llamada minima decide si son los datos o un tema nuevo.
+        Vive un solo turno. Devuelve (nuevo_texto, nota) o (None, ""). Nunca lanza. SOVNODE_PENDIENTE=0 lo apaga."""
+        try:
+            pend = getattr(self, "_tarea_pendiente", None)
+            if not pend:
+                return None, ""
+            self._tarea_pendiente = None          # vive un solo turno
+            if os.environ.get("SOVNODE_PENDIENTE", "1") == "0":
+                return None, ""
+            i = self._pos_adjunto(user_input)
+            texto = (user_input if i < 0 else user_input[:i]).strip()
+            resto = "" if i < 0 else user_input[i:]
+            pedido = str(pend.get("pedido") or "").strip()
+            if not pedido:
+                return None, ""
+            if resto:   # llego un archivo: son los datos; el texto que lo acompanha ("aqui esta") no aporta
+                extra = (" " + texto) if len(texto) > 25 else ""
+                return (pedido + extra + resto), ("[PENDIENTE] recibi el archivo que esperaba: continuo con '%s'" % pedido[:80])
+            if not texto or len(texto) > 6000:
+                return None, ""
+            if not (getattr(self, "cloud_backend_enabled", False) and str(getattr(self, "cloud_provider", "")).lower() == "anthropic"):
+                return None, ""
+            prompt = ("El asistente pidio datos para este pedido: " + pedido[:300] + "\n\nMENSAJE NUEVO DEL USUARIO:\n" + texto[:1500] +
+                      "\n\n¿El mensaje nuevo APORTA los datos pedidos (describe el tema, producto o contenido)? Si es otro pedido distinto, una pregunta sin relacion "
+                      'o charla, no. Responde SOLO JSON: {"datos": true|false}')
+            self._no_tools_once = True
+            self._lexical_guard._passthrough = True
+            try:
+                txt, _e, _d = self._call_llm_raw(prompt, target_model=getattr(self, "SMALL_MODEL_DEFAULT", "claude-haiku-5-5"), lang_override=lang,
+                                                 system_override="Eres un clasificador. Respondes solo JSON valido.",
+                                                 num_predict_override=60, perf_label="Pendiente")
+            finally:
+                self._no_tools_once = False
+                self._lexical_guard._passthrough = False
+            m = re.search(r"\{.*\}", str(txt), re.S)
+            d = json.loads(m.group(0)) if m else {}
+            if d.get("datos") is True:
+                return (pedido + "\n\n[ARCHIVO ADJUNTO: datos del usuario]\n```txt\n" + texto + "\n```"), ("[PENDIENTE] tomo tu mensaje como los datos que faltaban para '%s'" % pedido[:80])
+            return None, ""
+        except Exception:
+            return None, ""
+
+    def _attach_complaint_file(self, text: str) -> str:
+        """Si es una queja de comportamiento que no nombra archivo, devuelve el texto + "(en archivo.py)". Nunca lanza."""
+        try:
+            if not self._is_behavior_complaint(text):
+                return text
+            if self._EXISTING_FILE_REFERENCE_RE.search(text) or self._WS_FILE_EXT_RE.search(text):
+                return text
+            root = self.tools.sandbox.root_dir
+            exts = (".py", ".js", ".ts", ".html", ".css", ".java", ".c", ".cpp", ".cs", ".go", ".rs", ".lua")
+            files = [f for f in root.iterdir() if f.is_file() and f.suffix.lower() in exts and not f.name.startswith(".")]
+            if not files:
+                return text
+            names = {f.name for f in files}
+            _st = getattr(self, "_undo_stack", None) or []
+            pick = next((os.path.basename(p_) for p_, _c in reversed(_st) if os.path.basename(p_) in names), None)
+            if pick is None:
+                pick = max(files, key=lambda f: f.stat().st_mtime).name
+            return "%s (en %s)" % (text, pick)
+        except Exception:
+            return text
+
+    def _is_behavior_complaint(self, text: str) -> bool:
+        """Queja sobre como se comporta algo ("va muy rapido", "no aparece") con codigo en el workspace. Nunca lanza."""
+        try:
+            if os.environ.get("SOVNODE_COMPLAINT_INTENT", "1") == "0":
+                return False
+            if not self._workspace_tools_are_enabled():
+                return False
+            text = text or ""
+            return bool(
+                len(text) <= 240
+                and self._BEHAVIOR_COMPLAINT_RE.search(text)
+                and not self._NON_FILE_TOPIC_RE.search(text)
+                and not re.search(r"```", text)
+                and self._workspace_has_code_files()
+            )
+        except Exception:
+            return False
+
+    # "Deshacer" (captura 21 nov 2026: "deshaz ese cambio" -> "no tengo el historial", sugirio usar git). Antes de cada
+    # edicion se guarda la version previa del archivo (self._undo_stack); pedir deshacer la restaura SIN llamar al modelo.
+    _UNDO_REQUEST_RE: Pattern[str] = re.compile(
+        r"\bdesh[aá][zc]\w*|\bdeshacer\b|\brevi[eé]rt\w*|\brevertir\b|\bvuelve\s+(?:atr[aá]s|a\s+como\s+(?:estaba|era|lo\s+ten[ií]a))|"
+        r"\bquita\s+(?:ese|este|el\s+[uú]ltimo)\s+cambio|\bundo\b|\brevert\b|\broll\s*back\b", re.IGNORECASE)
+    _UNDO_PARTIAL_RE: Pattern[str] = re.compile(r"\b(?:pero|menos|excepto|salvo|solo|s[oó]lo|only|but|except)\b", re.IGNORECASE)
+
+    def _is_undo_request(self, text: str) -> bool:
+        """Pedido corto y claro de deshacer el ULTIMO cambio. Los parciales ("deshaz X pero deja Y") van al modelo. Nunca lanza."""
+        try:
+            if os.environ.get("SOVNODE_LOCAL_UNDO", "1") == "0" or not self._workspace_tools_are_enabled():
+                return False
+            t = text or ""
+            return bool(
+                len(t) <= 100 and self._UNDO_REQUEST_RE.search(t) and not self._UNDO_PARTIAL_RE.search(t)
+                and getattr(self, "_undo_stack", None)
+            )
+        except Exception:
+            return False
+
+    def _do_undo(self, lang: str, log_cb=None) -> str:
+        """Restaura la version previa del ultimo archivo editado. Devuelve el texto para el usuario."""
+        en = lang == "English"
+        try:
+            path, prev = self._undo_stack[-1]
+            res = self.execute_tool_from_call(
+                {"tool": "write_file", "parameters": {"path": path, "content": prev}}, lang=lang, log_cb=log_cb)
+            if not re.search(r"exitosamente|successfully", str(res), re.I):
+                return ("I could not restore `%s`: %s" if en else "No pude restaurar `%s`: %s") % (path, str(res)[:200])
+            self._undo_stack.pop()
+            with contextlib.suppress(Exception):
+                self.index_document_for_rag(path, prev)
+            return (("Done — I undid the last change to `%s` and restored the previous version." if en else
+                     "Listo: deshice el último cambio en `%s` y dejé el archivo como estaba antes.") % path)
+        except Exception as e:
+            return ("I could not undo the change: %r" if en else "No pude deshacer el cambio: %r") % (e,)
+
+    # MEDIDO (modo local, 21 nov): "cambia el color de fondo a azul oscuro" (sin nombrar archivo ni "mi proyecto") se
+    # trataba como charla SIN herramientas y el modelo contestaba "He cambiado el color..." sin tocar nada. Un verbo
+    # de cambio + algo tipico de un programa (color, fondo, puntaje, velocidad...) con codigo en el workspace es un
+    # pedido de edicion de archivos.
+    _CODE_OBJECT_RE: Pattern[str] = re.compile(
+        r"\b(?:colou?r(?:es)?|fondo|background|velocidad|speed|tama[ñn]o|size|t[ií]tulo|title|caption|puntaje|score|"
+        r"puntuaci[oó]n|vidas?|lives|salt\w*|jump|mario|bot[oó]n|button|ventana|window|variable|funci[oó]n|function|"
+        r"l[ií]nea|line|sprite|enemig\w*|enemy|jugador|player|pelota|ball|paleta|paddle|fuente|font|sonido|sound|"
+        r"nivel|level|bots?|serpiente|snake|gravedad|gravity|contador|counter|men[uú]|texto|text)\b", re.IGNORECASE)
+    _EDIT_VERB_EXT_RE: Pattern[str] = re.compile(
+        r"\b(?:add|change|set|make|fix|remove|replace|haz|pon|ponle|sube|baja|aumenta|disminuye|reduce|mueve|activa|"
+        r"desactiva|cambi\w*|agreg\w*|a[ñn]ad\w*|quit\w*|elimin\w*|corrig\w*|arregl\w*|modific\w*|actualiz\w*|"
+        r"renombr\w*|rename)\b", re.IGNORECASE)
+
+    _FOLLOWUP_CORRECTION_RE: Pattern[str] = re.compile(
+        r"^\s*(?:no\b[,.!]|mejor\b|en\s+vez\b|pero\s+(?:mejor|que)\b|rather\b|instead\b|actually\b)|"
+        r"\bno,?\s+mejor\b|\bmejor\s+(?:un|una|el|la|en|ponlo|hazlo|que)\b|\ben\s+vez\s+de\b|\binstead\s+of\b",
+        re.IGNORECASE)
+    _FOLLOWUP_NOT_RE: Pattern[str] = re.compile(r"gracias|thanks|thank\s+you|\bvale\b|\bok\b|perfecto|listo|deshaz|undo", re.IGNORECASE)
+
+    def _is_followup_correction(self, text: str) -> bool:
+        """«no, rojo no, mejor verde oscuro» justo despues de editar un archivo: corrige lo que se acaba de hacer."""
+        try:
+            text = (text or "").strip()
+            if not text or len(text) > 140 or self._FOLLOWUP_NOT_RE.search(text):
+                return False
+            # el archivo de la ultima edicion: el del flujo normal o el del tipografo local (cada uno rellena el suyo)
+            tgt = getattr(self, "_last_conversational_file_target", None) or getattr(self, "_local_last_target", None)
+            return bool(tgt and self._sandbox_file_exists(tgt) and self._FOLLOWUP_CORRECTION_RE.search(text))
+        except Exception:
+            return False
+
+    def _is_code_object_edit_request(self, text: str) -> bool:
+        """Verbo de cambio + objeto tipico de un programa, con codigo en el workspace. Nunca lanza."""
+        try:
+            if os.environ.get("SOVNODE_CODE_OBJECT_INTENT", "1") == "0":
+                return False
+            if not self._workspace_tools_are_enabled():
+                return False
+            text = text or ""
+            if self._is_followup_correction(text):
+                return True
+            return bool(
+                self._EDIT_VERB_EXT_RE.search(text)
+                and self._CODE_OBJECT_RE.search(text)
+                and not self._NON_FILE_TOPIC_RE.search(text)
+                and not re.search(r"\ben\s+(?:el\s+)?chat\b|\baqu[ií]\b|```", text, re.IGNORECASE)
+                and self._workspace_has_code_files()
+            )
+        except Exception:
+            return False
+
+    def _is_project_edit_request(self, text: str) -> bool:
+        """Verbo de modificar + referencia al proyecto (sin nombrar archivo) con archivos en el workspace. Nunca lanza."""
+        try:
+            if os.environ.get("SOVNODE_PROJECT_INTENT", "1") == "0":
+                return False
+            if not self._workspace_tools_are_enabled():
+                return False
+            text = text or ""
+            return bool(
+                self._FILE_MODIFY_VERB_RE.search(text)
+                and self._PROJECT_REFERENCE_RE.search(text)
+                and not self._NON_FILE_TOPIC_RE.search(text)
+                and not re.search(r"\ben\s+(?:el\s+)?chat\b|\baqu[ií]\b|```", text, re.IGNORECASE)
+                and self._workspace_has_code_files()
+            )
+        except Exception:
+            return False
 
     _TELEMETRY_OR_CMD_INTENT_RE: Pattern[str] = re.compile(
         r"telemetr[íi]a|telemetry|"
@@ -12240,6 +14762,17 @@ class Orchestrator:
         """
         if self._turn_wants_file_tools(user_input, decision):
             return True
+        # Pedidos de editar sin nombrar archivo ("hazlo mas divertido") en modo nube: el modelo debe TENER herramientas
+        # (si no, pregunta "que archivo?" aunque solo haya uno). Medido en bench_errores.py.
+        try:
+            if (getattr(self, "cloud_backend_enabled", False)
+                    and os.environ.get("SOVNODE_EDIT_TOOLS", "1") != "0"
+                    and self._workspace_tools_are_enabled()):
+                import local_edit as _LE
+                if _LE.is_edit_request(user_input or "") and not self._is_terminal_paste(user_input):
+                    return True
+        except Exception:
+            pass
         return bool(self._TELEMETRY_OR_CMD_INTENT_RE.search(user_input or ""))
 
     _WORKSPACE_KEYWORD_RE: Pattern[str] = re.compile(r"\bworkspace\b", re.IGNORECASE)
@@ -12316,6 +14849,8 @@ class Orchestrator:
             and self._sandbox_file_exists(self._last_conversational_file_target)
         ):
             return True
+        if self._is_project_edit_request(text) or self._is_code_object_edit_request(text):
+            return True
         return False
 
     def _is_file_write_turn(
@@ -12327,6 +14862,61 @@ class Orchestrator:
         if not self._turn_wants_file_tools(user_input, decision):
             return False
         return self._has_file_write_intent(user_input)
+
+    # ---- Modelo pequeno de Nube para codigo simple (pedido 2026-11-29) ----
+    SMALL_MODEL_DEFAULT: str = "claude-haiku-5-5"
+    SMALL_MODEL_MAX_WORDS: int = 25
+    _SMALL_CODE_RE: Pattern[str] = re.compile(
+        r"\b(?:c[o\u00f3]digo|code|juego|game|script|programa|program|funci[o\u00f3]n|function|"
+        r"calculadora|calculator|clase|class|snake|pong|flappy|mario|tetris|tres en raya|tic.?tac.?toe)\b",
+        re.IGNORECASE,
+    )
+    _SMALL_COMPLEX_RE: Pattern[str] = re.compile(
+        r"\b(?:3d|three\.?js|ursina|blender|multijugador|multiplayer|base de datos|database|"
+        r"servidor|server|api|arquitectura|architecture|optimiza|optimi[sz]e|refactor|"
+        r"bug|error|arregla|corrige|fix|debug|encuentra|seguridad|security)\b",
+        re.IGNORECASE,
+    )
+
+    def pick_small_model_for_turn(self, user_input: str) -> Optional[str]:
+        """Modelo pequeno para este turno, o None (se usa el modelo normal).
+        Solo con la opcion activa, Nube de Anthropic, pedido CORTO de codigo NUEVO y simple.
+        Ediciones de archivos existentes, bugs y pedidos complejos se quedan en el modelo normal."""
+        try:
+            if not getattr(self, "small_model_enabled", False) or not getattr(self, "cloud_backend_enabled", False):
+                return None
+            if getattr(self, "cloud_provider", self.CLOUD_PROVIDER_ANTHROPIC) != self.CLOUD_PROVIDER_ANTHROPIC:
+                return None
+            small = (getattr(self, "small_model_id", "") or self.SMALL_MODEL_DEFAULT).strip()
+            if not small or small == self.cloud_model_id:
+                return None
+            text = user_input or ""
+            if len(text.split()) > self.SMALL_MODEL_MAX_WORDS:
+                return None
+            if not self._SMALL_CODE_RE.search(text) or self._SMALL_COMPLEX_RE.search(text):
+                return None
+            if self._EXISTING_FILE_REFERENCE_RE.search(text) or self._is_project_edit_request(text):
+                return None
+            return small
+        except Exception:
+            return None
+
+    def run_turn_small(self, user_input: str, *args: Any, **kwargs: Any):
+        """Igual que run_turn, pero con el modelo pequeno SOLO durante este turno (se restaura siempre)."""
+        small = self.pick_small_model_for_turn(user_input)
+        if not small:
+            yield from self.run_turn(user_input, *args, **kwargs)
+            return
+        original = self.cloud_model_id
+        self.cloud_model_id = small
+        try:
+            log_cb = kwargs.get("log_cb") or getattr(self, "_live_log_sink", None)
+            if callable(log_cb):
+                with contextlib.suppress(Exception):
+                    log_cb(f"[MODELO CHICO] pedido corto y simple de codigo -> {small} (en vez de {original})")
+            yield from self.run_turn(user_input, *args, **kwargs)
+        finally:
+            self.cloud_model_id = original
 
     def _is_fast_write_eligible(self, user_input: str) -> bool:
         """
@@ -12369,7 +14959,7 @@ class Orchestrator:
                 f"```python\n{source}\n```"
             )
         return (
-            f"Acá tenés un {_pretty_name} básico y funcional:\n\n"
+            f"Acá tienes un {_pretty_name} básico y funcional:\n\n"
             f"```python\n{source}\n```"
         )
 
@@ -12471,6 +15061,8 @@ class Orchestrator:
         # otro archivo tenga una fecha de modificación más nueva.
         if mod_target is None:
             mod_target = self._match_workspace_file_by_phrase(user_input)
+        if mod_target is None:
+            mod_target = self._match_workspace_file_by_stem_ext(user_input)
         # BLINDAJE (2026-09-17, pedido explicito del usuario -- ver
         # `_most_recent_workspace_file`): ULTIMO fallback, solo cuando
         # los tres de arriba no resolvieron nada Y el pedido ya suena a
@@ -12500,20 +15092,27 @@ class Orchestrator:
         # relacionado con archivos.
         if (
             mod_target is None
-            and self._FILE_MODIFY_VERB_RE.search(user_input)
+            and (self._FILE_MODIFY_VERB_RE.search(user_input) or (os.environ.get("SOVNODE_MODIFY_BY_OBJECT", "0") == "1" and self._is_code_object_edit_request(user_input)))
             and not self._NON_FILE_TOPIC_RE.search(user_input)
             and self._last_conversational_file_target
             and self._sandbox_file_exists(self._last_conversational_file_target)
         ):
             mod_target = self._last_conversational_file_target
-        if mod_target is None and self._FILE_MODIFY_VERB_RE.search(user_input):
+        if mod_target is None and (self._FILE_MODIFY_VERB_RE.search(user_input) or (os.environ.get("SOVNODE_MODIFY_BY_OBJECT", "0") == "1" and self._is_code_object_edit_request(user_input))):
             mod_target = self._most_recent_workspace_file()
         mod_is_modify = bool(
             mod_target
-            and self._FILE_MODIFY_VERB_RE.search(user_input)
+            and (self._FILE_MODIFY_VERB_RE.search(user_input) or (os.environ.get("SOVNODE_MODIFY_BY_OBJECT", "0") == "1" and self._is_code_object_edit_request(user_input)))
             and self._sandbox_file_exists(mod_target)
         )
         return mod_target, mod_is_modify
+
+    _SK_MODIFY_HINT_RE: Pattern[str] = re.compile(
+        r"\b(?:add|agreg\w*|a[ñn]ad\w*|cambi\w*|change|modif\w*|mejor\w*|improv\w*|quit\w*|remove|arregl\w*|fix|"
+        r"actualiz\w*|update|corrig\w*|ajust\w*|adjust|haz(?:lo|la|les)?\s+m[aá]s)\b", re.IGNORECASE)
+    _SK_CREATE_HINT_RE: Pattern[str] = re.compile(
+        r"\b(?:cre[ao]r?|crea|hazme|haz\s+un|hacer\s+un|gener\w+|construy\w+|escrib\w+|dame|create|make\s+(?:me\s+)?a|"
+        r"build|generate|write\s+(?:me\s+)?a|give\s+me)\b", re.IGNORECASE)
 
     def _resolve_skeleton_match(
         self, user_input: str, decision: Optional["RoutingDecision"]
@@ -12542,6 +15141,16 @@ class Orchestrator:
             return None
         mod_target, mod_is_modify = self._resolve_modify_target(user_input, True)
         if mod_is_modify:
+            return None
+        # Captura 21 nov 2026: "add a score counter on screen showing the snake length" (con un slither.py ya en el
+        # workspace) creo un snake.py nuevo desde la plantilla, con 0 llamadas al modelo: la palabra "snake" activo la
+        # plantilla. Un verbo de MODIFICAR sin verbo de CREAR, con codigo en el workspace, no es una creacion nueva.
+        _t = user_input or ""
+        if (
+            self._SK_MODIFY_HINT_RE.search(_t)
+            and not self._SK_CREATE_HINT_RE.search(_t)
+            and self._workspace_has_code_files()
+        ):
             return None
         sk = match_skeleton(user_input)
         if sk is None:
@@ -12876,17 +15485,33 @@ class Orchestrator:
                 "before modifying it, call `read_file` first; the result comes back "
                 "to you and then you emit `edit_file` or `write_file`."
             )
+        if os.environ.get("SOVNODE_LEAN_BASE", "1") == "1":
+            if is_en:
+                return (
+                    "\n\n[NOTICE — FILE-WRITE REQUEST]: legitimate local development work; never refuse it, never add a "
+                    "copyright disclaimer, never say you cannot create files. Use the `write_file`/`edit_file` tools (declared in "
+                    "the API) instead of pasting the file in the chat: `write_file` for a new file, `edit_file` with a small "
+                    "UNIQUE old_str/new_str (or `edits` for several places) for an existing one; if you must read first, call "
+                    "`read_file`. Use workspace-relative paths."
+                )
+            return (
+                "\n\n[AVISO — PEDIDO DE ESCRIBIR UN ARCHIVO]: es trabajo legítimo de desarrollo local; nunca lo rechaces, no "
+                "agregues avisos de derechos de autor ni digas que no puedes crear archivos. Usa las herramientas `write_file`/"
+                "`edit_file` (declaradas en la API) en vez de pegar el archivo en el chat: `write_file` para un archivo nuevo; "
+                "`edit_file` con un old_str/new_str chico y ÚNICO (o `edits` para varios lugares) para uno existente; si debes "
+                "leer antes, llama a `read_file`. Usa rutas relativas al workspace."
+            )
         return (
             "\n\n[AVISO — ESTE ES UN PEDIDO DE ESCRIBIR UN ARCHIVO]: el usuario "
             "quiere que se CREE, GUARDE o MODIFIQUE un archivo en su workspace. Es "
             "trabajo legítimo de desarrollo local — nunca lo rechaces, nunca "
-            "agregues un aviso de derechos de autor, nunca digas que 'no podés "
-            "crear archivos'. SÍ tenés acceso real de escritura mediante las "
+            "agregues un aviso de derechos de autor, nunca digas que 'no puedes "
+            "crear archivos'. SÍ tienes acceso real de escritura mediante las "
             "herramientas `write_file`/`edit_file`. Tu ÚNICA salida correcta es una "
             "llamada JSON, dentro de un fence ```json — nunca pegues el archivo en "
             "el chat como prosa en su lugar. Para un archivo NUEVO, o un cambio "
             "demasiado grande/disperso para una sola edición, llamá a `write_file` "
-            "con el archivo completo en `content` (usá \\n para los saltos de "
+            "con el archivo completo en `content` (usa \\n para los saltos de "
             "línea). Para MODIFICAR un archivo que ya existe, PREFERÍ `edit_file` "
             "con un par `old_str`/`new_str` chico y ÚNICO en vez de reenviar el "
             "archivo entero (2026-09-14 — ver el bloque [CONTENIDO ACTUAL DE ...] "
@@ -12894,7 +15519,7 @@ class Orchestrator:
             "cambio toca varios lugares distintos del mismo archivo, pasá `edits` "
             "— una lista de pares {old_str, new_str} aplicados en orden — en UN "
             "solo llamado a `edit_file`, en vez de reescribir el archivo entero con "
-            "`write_file` (2026-09-17). Usá "
+            "`write_file` (2026-09-17). Usa "
             "una ruta relativa a la raíz del workspace (p. ej. \"flappy_bird.py\"), "
             "no una ruta absoluta ni un prefijo \"workspace/\". Si necesitás leer un "
             "archivo existente antes de modificarlo, llamá primero a `read_file`; el "
@@ -12902,6 +15527,42 @@ class Orchestrator:
         )
 
     def _get_file_ops_system_prompt(self, lang: str) -> str:
+        """
+        Cabecera de operaciones con archivos. Con motor de NUBE (Gemini/Claude) las
+        herramientas ya viajan en el formato nativo de la API (function calling), asi
+        que la copia en texto -- el JSON de TOOLS_SCHEMA y los 6 ejemplos ```json -- es
+        redundante y se pagaba en CADA llamada (~4400 caracteres, ~1100 tokens; medido en
+        la traza del benchmark 2026-11-17). Con Ollama se mantiene el texto completo.
+        SOVNODE_SLIM_CLOUD_PROMPT=0 restaura el comportamiento anterior.
+        """
+        full = self._get_file_ops_system_prompt_full(lang)
+        if self._local_profile_active() and os.environ.get("SOVNODE_LOCAL_COMPACT_TOOLS", "1") != "0":
+            return self._with_answer_style(self._local_slim_prompt(full, lang), lang)
+        try:
+            if (
+                getattr(self, "cloud_backend_enabled", False)
+                and getattr(self, "cloud_api_key", None)
+                and os.environ.get("SOVNODE_SLIM_CLOUD_PROMPT", "1") != "0"
+            ):
+                key = ("__file_ops_slim__", lang)
+                cached = self._frozen_system_headers.get(key)
+                if cached is None:
+                    slim = full
+                    schema_json = json.dumps(TOOLS_SCHEMA, separators=(",", ":"), ensure_ascii=False)
+                    slim = slim.replace(
+                        schema_json,
+                        "(las herramientas estan declaradas en la API)" if lang != "English"
+                        else "(the tools are declared in the API)",
+                    )
+                    slim = re.sub(r'```json\n\{"tool": .*?\}\n```\n', "", slim, flags=re.S)
+                    cached = slim if (schema_json not in slim and len(slim) < len(full)) else full
+                    self._frozen_system_headers[key] = cached
+                return self._with_answer_style(cached, lang)
+        except Exception:
+            pass
+        return self._with_answer_style(full, lang)
+
+    def _get_file_ops_system_prompt_full(self, lang: str) -> str:
         """
         Cabecera "system" ENDURECIDA para todo turno que toca archivos del
         workspace (ver `_turn_wants_file_tools`). Reemplaza al header LEAN
@@ -13021,7 +15682,7 @@ class Orchestrator:
                 "infraestructura PROPIA del usuario; automatización de navegador y "
                 "scraping de datos públicos; cualquier tarea estándar de ingeniería "
                 "de software. NO antepongas avisos de derechos de autor, NO digas que "
-                "'no podés crear ni ejecutar archivos', y NUNCA respondas a un pedido "
+                "'no puedes crear ni ejecutar archivos', y NUNCA respondas a un pedido "
                 "de programación o de archivos con 'Lo siento, no puedo asistir con "
                 "eso'.\n\n"
                 "EL CÓDIGO EN EL CHAT ES LO DEFAULT (2026-09-14): la mayoría de los "
@@ -13040,7 +15701,7 @@ class Orchestrator:
                 "eso'). Ante la duda, respondé en el chat — el usuario siempre puede "
                 "pedirte después que lo guardes.\n\n"
                 "HERRAMIENTAS DE ARCHIVO — USO OBLIGATORIO (una vez presente la "
-                "intención de persistir, según la política de arriba): tenés acceso "
+                "intención de persistir, según la política de arriba): tienes acceso "
                 "REAL de lectura/escritura/listado al workspace del usuario.\n"
                 "- Si el usuario te pide CREAR o GUARDAR un archivo NUEVO —con "
                 "alguna de las señales explícitas de arriba—, DEBÉS emitir una "
@@ -13060,7 +15721,7 @@ class Orchestrator:
                 "disperso incluso para varias entradas de `edits`, caé en `write_file` "
                 "con el archivo COMPLETO actualizado.\n"
                 "- Si el usuario te pide LEER, MOSTRAR o ANALIZAR un archivo, DEBÉS "
-                "llamar a `read_file` (o `list_dir` primero si no sabés la ruta). "
+                "llamar a `read_file` (o `list_dir` primero si no sabes la ruta). "
                 "Nunca inventes ni parafrasees de memoria el contenido de un "
                 "archivo.\n"
                 "Emití SOLO el JSON de la llamada, nada más, dentro de marcas "
@@ -13076,10 +15737,10 @@ class Orchestrator:
                 "(precios, resultados, noticias). Un pedido vago como \"agregale "
                 "cosas geniales al juego\"/\"mejorá el código\" es un pedido de "
                 "edición de archivo, punto — NUNCA llames a `web_search` para eso "
-                "solo porque contiene una palabra como \"juego\"/\"código\"; usá "
+                "solo porque contiene una palabra como \"juego\"/\"código\"; usa "
                 "`read_file`/`edit_file` como arriba.\n"
                 '```json\n{"tool": "web_search", "parameters": {"query": "precio actual del dolar blue"}}\n```\n'
-                "RUTAS: la carpeta del workspace del usuario es la raíz relativa. Usá "
+                "RUTAS: la carpeta del workspace del usuario es la raíz relativa. Usa "
                 "\"flappy_bird.py\" o \"src/juego.py\" — NUNCA una ruta absoluta y "
                 "NUNCA un prefijo \"workspace/\". Cuando escribís un archivo con "
                 "`write_file`, poné el archivo COMPLETO en `content`, entero y "
@@ -13173,6 +15834,32 @@ class Orchestrator:
         if not code or not code.strip():
             return True
         return bool(cls._PARTIAL_STUB_RE.search(code))
+
+    _READ_QUESTION_RE: Pattern[str] = re.compile(
+        r"\b(?:cu[aá]l(?:es)?|qu[eé]|qui[eé]n|d[oó]nde|cu[aá]nt[oa]s?|c[oó]mo|valor|explic\w*|"
+        r"describ\w*|resum\w*|muestr\w*|mostr\w*|busc\w*|encuentr\w*|"
+        r"what|which|who|where|how|explain|describe|summari[sz]e|show|find|value)\b",
+        re.IGNORECASE,
+    )
+    _NOT_READ_ACTION_RE: Pattern[str] = re.compile(
+        r"\b(?:ejecut\w*|corre|corr[eé]lo|run|instal\w*|abr[ií]\w*|cre[aá]\w*|gener\w*|escrib\w*|"
+        r"write|create|make|build|implement\w*)\b",
+        re.IGNORECASE,
+    )
+
+    def _is_existing_file_question(self, user_input: str) -> bool:
+        """Pregunta de SOLO lectura sobre un archivo que ya existe en el workspace (sin verbo de
+        modificar/crear/ejecutar). Nunca lanza."""
+        try:
+            text = user_input or ""
+            if self._FILE_MODIFY_VERB_RE.search(text) or self._NOT_READ_ACTION_RE.search(text):
+                return False
+            if not self._READ_QUESTION_RE.search(text):
+                return False
+            fn = self._extract_target_filename(text, "")
+            return bool(fn) and self._sandbox_file_exists(fn)
+        except Exception:
+            return False
 
     def _sandbox_file_exists(self, rel_path: Optional[str]) -> bool:
         """¿`rel_path` existe como archivo bajo la raíz del ToolSandbox
@@ -13292,6 +15979,27 @@ class Orchestrator:
         los dos substring literal del otro sin esta normalización.
         """
         return re.sub(r"[.,!?;:'\"]", "", re.sub(r"\s+", "", text or ""))
+
+    def _match_workspace_file_by_stem_ext(self, user_input: str) -> Optional[str]:
+        """Archivo del workspace nombrado como 'mario py' / 'mario.py' / 'mario. py' (nombre + extension, aunque falte el punto).
+        Incluye nombres de una sola palabra: nombrar tambien la extension es una senal explicita. Unico o None."""
+        try:
+            text = (user_input or "").lower()
+            root = self.tools.sandbox.root_dir
+            hits = []
+            for entry in os.scandir(root):
+                if not entry.is_file() or entry.name.startswith("."):
+                    continue
+                stem, ext = os.path.splitext(entry.name.lower())
+                ext = ext.lstrip(".")
+                if len(stem) < 3 or not ext:
+                    continue
+                words = stem.replace("_", " ").replace("-", " ")
+                if re.search(r"(?<![a-z0-9])" + re.escape(words) + r"\s?\.?\s?" + re.escape(ext) + r"(?![a-z0-9])", text):
+                    hits.append(entry.name)
+            return hits[0] if len(hits) == 1 else None
+        except Exception:
+            return None
 
     def _match_workspace_file_by_phrase(self, user_input: str) -> Optional[str]:
         """
@@ -13473,8 +16181,7 @@ class Orchestrator:
             f"Arreglá el error de arriba en `{target}`."
         ), "ok"
 
-    @staticmethod
-    def _current_file_context(path: str, content: str, lang: Optional[str]) -> str:
+    def _current_file_context(self, path: str, content: str, lang: Optional[str]) -> str:
         """Bloque para inyectar el contenido ACTUAL de un archivo que se va
         a MODIFICAR — así el modelo lo edita entero en vez de reemplazarlo
         por lo que recuerde. Se acota a ~4500 chars (un archivo más grande
@@ -13512,7 +16219,20 @@ class Orchestrator:
         texto, no una garantía) pero apunta al motivo real de la falla en
         vez de solo a "unicidad", que ya se cumplía."""
         is_en = (lang or "Spanish") == "English"
-        body = content if len(content) <= 4500 else content[:4500] + "\n[... recortado ...]"
+        # Antes el tope era 4500 caracteres: un archivo de ~8 KB llegaba cortado y el
+        # modelo gastaba una llamada extra en read_file para ver el resto (medido:
+        # turno "mejora el juego de la calculadora", read_file lineas 70-150).
+        # SOVNODE_INLINE_FILE_CHARS ajusta el tope (4500 = comportamiento anterior).
+        try:
+            _lim = int(os.environ.get("SOVNODE_INLINE_FILE_CHARS", "12000"))
+        except ValueError:
+            _lim = 12000
+        if self._local_profile_active():
+            try:
+                _lim = int(os.environ.get("SOVNODE_LOCAL_INLINE_CHARS", "3500"))
+            except ValueError:
+                _lim = 3500
+        body = content if len(content) <= _lim else content[:_lim] + "\n[... recortado ...]"
         if is_en:
             return (
                 f"\n\n[CURRENT CONTENT OF `{path}` — apply the requested change to "
@@ -13769,6 +16489,28 @@ class Orchestrator:
                 "este turno — generando el cambio directamente sobre el "
                 "contenido real en vez de releerlo de nuevo."
             )
+
+        # BLINDAJE (benchmark 2026-11-16, MEDIDO: 'explicar' pagaba una llamada
+        # FileSalvage extra de ~$0.012 y ~18s): una PREGUNTA sobre un archivo que ya
+        # existe ("explica que hace la funcion X de a.py") respondida con texto no es
+        # un fallo de "no produjo codigo" -- no hay nada que regenerar.
+        if (
+            target_exists
+            and not is_modify
+            and not refused
+            and not code_payload  # (stub es True con payload vacio, por eso no se usa aqui)
+            and len((raw_response or "").strip()) >= 80
+            and re.search(
+                r"\b(?:explic\w*|explain\w*|qu[eé]\s+hace|what\s+does|describ\w*|"
+                r"resum\w*|summari[sz]e|para\s+qu[eé]\s+sirve|c[oó]mo\s+funciona|how\s+does)\b",
+                user_input or "", re.IGNORECASE,
+            )
+        ):
+            _log(
+                f"Blindaje de archivos: pregunta sobre '{filename}' respondida con "
+                "texto — no se regenera."
+            )
+            return None, None
 
         if (not code_payload) or refused or stub:
             if refused:
@@ -14047,6 +16789,31 @@ class Orchestrator:
                 ),
             )
 
+        # Perfil local: si el pedido es de analizar/editar/confirmar, los carriles de Python deciden solos
+        # (no leen decision.path), asi que la ronda del Router0.5B (3-7 s medidos) no cambia nada. SOVNODE_LOCAL_SKIP_ROUTER=0 la devuelve.
+        try:
+            if self._local_profile_active() and os.environ.get("SOVNODE_LOCAL_SKIP_ROUTER", "1").strip() != "0":
+                if True:  # modo local: siempre las reglas de Python, sin ronda con el modelo 0.5B
+                    return replace(
+                        deterministic,
+                        elapsed_ms=(time.perf_counter() - start) * 1000,
+                        reason=f"{deterministic.reason} [Router0.5B saltado: perfil local, el carril de Python decide]",
+                    )
+        except Exception:
+            pass
+        # MEDIDO (2026-11-19, ui_lag.log): con la nube activa, el Router0.5B igual llamaba al Ollama LOCAL (carga de modelo en
+        # RAM + espera detras del precalentado): entre Enter y la primera llamada a Claude pasaban 5-24 s sin nada en pantalla.
+        # Con la nube activa decide el IntentRouter determinista (microsegundos). SOVNODE_CLOUD_LLM_ROUTER=1 lo devuelve.
+        try:
+            if (getattr(self, "cloud_backend_enabled", False) and getattr(self, "cloud_api_key", None)
+                    and os.environ.get("SOVNODE_CLOUD_LLM_ROUTER", "0").strip() != "1"):
+                return replace(
+                    deterministic,
+                    elapsed_ms=(time.perf_counter() - start) * 1000,
+                    reason=f"{deterministic.reason} [Router0.5B saltado: motor en la nube, decide IntentRouter]",
+                )
+        except Exception:
+            pass
         llm_path = self._llm_router_classify(user_input)
         elapsed = (time.perf_counter() - start) * 1000
         router_model_label = getattr(self, "router_model", "?")
@@ -14143,6 +16910,8 @@ class Orchestrator:
         MEDIDO) sigue sin aplicar por la misma razón: ese prompt nunca se
         activa en este pipeline, cambie o no el modelo de pesos.
         """
+        if self._local_profile_active() and os.environ.get("SOVNODE_LOCAL_SINGLE_MODEL", "1").strip() != "0":
+            return self.general_model      # un solo modelo en memoria: evita recargar pesos al alternar
         if SignalTag.CODE_COMPLEX in decision.tags:
             return self.coder_model
         return self.general_model
@@ -14512,6 +17281,2080 @@ class Orchestrator:
             "decode_s": decode_s,
         }
         return self.last_generation_stats
+
+    def _local_profile_active(self) -> bool:
+        """True cuando el turno corre con modelo LOCAL (Ollama) y el perfil rapido local no esta apagado
+        (SOVNODE_LOCAL_PROFILE=0 lo apaga y vuelve al comportamiento anterior)."""
+        if os.environ.get("SOVNODE_LOCAL_PROFILE", "1").strip() == "0":
+            return False
+        return not (getattr(self, "cloud_backend_enabled", False) and getattr(self, "cloud_api_key", None))
+
+    def _local_trim_context(self, ctx: str) -> str:
+        """Perfil local, pedidos de archivo: sin los trozos RAG historicos y con tope de caracteres
+        (inicio = memoria de la conversacion, final = lo mas reciente). El archivo se lee con herramientas."""
+        marker = "\n--- RAG HISTÓRICO ---\n"
+        if marker in ctx:
+            ctx = ctx.split(marker, 1)[0]
+        try:
+            cap = int(os.environ.get("SOVNODE_LOCAL_CTX_CHARS", "2400"))
+        except ValueError:
+            cap = 2400
+        if len(ctx) > cap:
+            head = min(600, cap // 3)
+            ctx = ctx[:head] + "\n[...]\n" + ctx[-(cap - head):]
+        return ctx
+
+
+    # ------------------------------------------------------------------ carril de tiro unico (nube Gemini)
+    # Una sola llamada SIN herramientas para pedidos de edicion sobre UN archivo .py o sobre un PROYECTO chico de varios
+    # archivos .py. Python valida todo antes de tocar nada y, si algo no cuadra, el turno sigue por el camino normal.
+    _LANE_SYSTEM = (
+        "You are an expert programmer. You receive a request and the current content of the project file(s). "
+        "Reply with the COMPLETE new content of EVERY file you must modify, each in exactly this format:\n"
+        "FILE: <filename>\n```python\n<full file content>\n```\n"
+        "Include ONLY the files that change. Change only what the request needs; keep everything else exactly as it is. "
+        "When the request affects several places (a rename, a changed signature, a bug whose fix touches callers), search ALL the "
+        "provided files for EVERY use (definitions, imports, calls, attribute accesses) and update ALL of them consistently. "
+        "Never leave an import or a call pointing to a name that no longer exists. "
+        "Keep every existing function signature compatible: when you add a parameter to an existing function, give it a default value, "
+        "because callers outside the provided files may exist. "
+        "If the request names several areas (for example graphics AND optimization) or asks to improve something in general, make a concrete change for EACH area named instead of one tiny tweak. If part of the request cannot apply to this program (for example optimizing FPS in a static picture that has no animation loop), say so plainly in the summary instead of pretending it was done. "
+        "After the files add a short summary of the change (one or two sentences)."
+    )
+    _LANE_WHOLE_MAX_CHARS = 5000      # por encima: el modelo responde con bloques BUSCAR/REEMPLAZAR (sale mas barato y no puede truncar)
+    _LANE_SYSTEM_BLOCKS = (
+        "You are an expert programmer. You receive a request and the current content of the project file(s). "
+        "Reply ONLY with edit blocks, in exactly this format (repeat the block as many times as needed; before each group of "
+        "blocks write the file header):\n"
+        "FILE: <filename>\n<<<BUSCAR>>>\n```python\n(a few lines copied EXACTLY from the current code)\n```\n<<<REEMPLAZAR>>>\n"
+        "```python\n(those same lines modified, keeping EVERY line's exact indentation)\n```\n<<<FIN>>>\n"
+        "ALWAYS put the code of each part inside a ```python fence so indentation is preserved. "
+        "Change the minimum needed. When the request affects several places (a rename, a changed signature, a bug whose fix "
+        "touches callers), search ALL the provided files for EVERY use and add a block for each. "
+        "Never leave an import or a call pointing to a name that no longer exists. Never delete code the request does not ask to remove. "
+        "Keep every existing function signature compatible: when you add a parameter to an existing function, give it a default value, "
+        "because callers outside the provided files may exist. "
+        "If the request names several areas (for example graphics AND optimization) or asks to improve something in general, make a concrete change for EACH area named instead of one tiny tweak. If part of the request cannot apply to this program (for example optimizing FPS in a static picture that has no animation loop), say so plainly in the summary instead of pretending it was done. "
+        "After the last block add a short summary of the change (one or two sentences)."
+    )
+    _LANE_REMOVAL_RE = re.compile(
+        r"elimin|borr[ae]|quit[ae]|remov|delet|renombr|renam|cambia\w*\s+el\s+nombre|reemplaz|replac|reescrib|rewrit|refactor|"
+        r"fusion|merg|junt[ae]|mueve|move|sustitu|substitut|reorganiz", re.IGNORECASE)
+    _LANE_MAX_FILES = 8
+    _LANE_MAX_FILE_CHARS = 12000
+    _LANE_MAX_TOTAL_CHARS = 30000
+    _LANE_MAX_CHANGED = 4
+    _LANE_RENAME_RE = re.compile(
+        r"(?:renombr\w*|rename|cambia(?:r|le)?\s+el\s+nombre\s+de)\s+(?:la\s+|el\s+|the\s+)?"
+        r"(?:funci[oó]n|m[eé]todo|clase|variable|function|method|class|variable)?\s*[`'\"]?(\w+)[`'\"]?\s*"
+        r"(?:a|por|to|as|->)\s+[`'\"]?(\w+)[`'\"]?", re.IGNORECASE)
+
+    @staticmethod
+    def _lane_parse_files(text: str) -> Dict[str, str]:
+        out: Dict[str, str] = {}
+        for m in re.finditer(r"FILE:\s*`?([\w./\\-]+)`?\s*\n```[a-zA-Z]*\n(.*?)\n```", text or "", re.S):
+            out[m.group(1).strip().replace("\\", "/")] = m.group(2) + "\n"
+        return out
+
+    @staticmethod
+    def _lane_explain_mismatch(src: str, old: str) -> str:
+        """Dice EXACTAMENTE que linea del bloque BUSCAR no coincide con el archivo (para que el reintento pueda corregirlo)."""
+        o_lines = [l for l in old.strip("\n").split("\n")]
+        s_lines = src.split("\n")
+        norm = [l.strip() for l in s_lines]
+        first = next((l.strip() for l in o_lines if l.strip()), "")
+        starts = [i for i, l in enumerate(norm) if l == first]
+        if not starts:
+            return "the first line of your SEARCH block (%r) does not exist in the file. Copy the lines EXACTLY from the file." % first[:90]
+        best_i, best_n = starts[0], 0
+        for st in starts:
+            j, n = st, 0
+            for ol in o_lines:
+                if not ol.strip():
+                    continue
+                while j < len(norm) and not norm[j]:
+                    j += 1
+                if j < len(norm) and norm[j] == ol.strip():
+                    n += 1
+                    j += 1
+                else:
+                    break
+            if n > best_n:
+                best_i, best_n = st, n
+        nonblank = [l for l in o_lines if l.strip()]
+        if best_n >= len(nonblank):
+            return "the SEARCH block matches more than once or only differs in blank lines; use a shorter, unique block."
+        bad = nonblank[best_n]
+        j = best_i
+        cnt = 0
+        while j < len(norm) and cnt < best_n:
+            if norm[j]:
+                cnt += 1
+            j += 1
+        while j < len(norm) and not norm[j]:
+            j += 1
+        real = s_lines[j].strip() if j < len(s_lines) else "(end of file)"
+        return ("line %d of your SEARCH block is %r but the file has %r at that point. Do not skip, summarize or use '...'; "
+                "copy consecutive lines exactly, or use a SHORTER block of 2-4 consecutive lines." % (best_n + 1, bad.strip()[:90], real[:90]))
+
+    def _lane_apply_blocks(self, originals: Dict[str, str], texto: str) -> Tuple[Dict[str, str], str]:
+        """Aplica bloques BUSCAR/REEMPLAZAR (con 'FILE: nombre' si hay varios archivos) sobre una copia. ({archivo: texto_nuevo}, error)."""
+        import local_edit as LE
+        parts = re.split(r"(?m)^FILE:\s*`?([\w./\\-]+)`?\s*$", texto or "")
+        segs: Dict[str, str] = {}
+        if len(parts) == 1:
+            if len(originals) != 1:
+                return {}, "missing the 'FILE: <filename>' header before the blocks"
+            segs[next(iter(originals))] = texto
+        else:
+            for i in range(1, len(parts) - 1, 2):
+                nm = parts[i].strip().replace("\\", "/")
+                segs[nm] = segs.get(nm, "") + "\n" + parts[i + 1]
+        proposed: Dict[str, str] = {}
+        for nm, body in segs.items():
+            if nm not in originals:
+                return {}, "the file '%s' does not exist in the project (do not create new files)" % nm
+            blocks = LE.parse_blocks(body)
+            if not blocks:
+                return {}, "no <<<BUSCAR>>>/<<<REEMPLAZAR>>>/<<<FIN>>> blocks found for %s" % nm
+            src = originals[nm]
+            edits = LE.build_edits(src, blocks)
+            if edits is None:
+                cur_ = src
+                for k_, (old_, new_) in enumerate(blocks, 1):
+                    loc_ = LE.locate(cur_, old_)
+                    if loc_ is None:
+                        return {}, "%s: block %d: %s" % (nm, k_, self._lane_explain_mismatch(cur_, old_))
+                    cur_ = cur_[:loc_[0]] + LE.reindent(new_, loc_[2]) + cur_[loc_[1]:]
+                return {}, "%s: %s" % (nm, LE.why_edits_failed(src, body))
+            cur = src
+            for e in edits:
+                cur = cur.replace(e["old_str"], e["new_str"], 1)
+            proposed[nm] = cur
+        return proposed, ""
+
+    @staticmethod
+    def _lane_defined_names(tree) -> Set[str]:
+        import ast as _a
+        names: Set[str] = set()
+
+        def targets(t):
+            if isinstance(t, _a.Name):
+                names.add(t.id)
+            elif isinstance(t, (_a.Tuple, _a.List)):
+                for e in t.elts:
+                    targets(e)
+
+        def visit(body):
+            for st in body:
+                if isinstance(st, (_a.FunctionDef, _a.AsyncFunctionDef, _a.ClassDef)):
+                    names.add(st.name)
+                elif isinstance(st, _a.Assign):
+                    for t in st.targets:
+                        targets(t)
+                elif isinstance(st, (_a.AnnAssign, _a.AugAssign)):
+                    targets(st.target)
+                elif isinstance(st, _a.Import):
+                    for al in st.names:
+                        names.add((al.asname or al.name).split(".")[0])
+                elif isinstance(st, _a.ImportFrom):
+                    for al in st.names:
+                        names.add(al.asname or al.name)
+                elif isinstance(st, (_a.If, _a.For, _a.While, _a.With, _a.AsyncFor, _a.AsyncWith)):
+                    visit(st.body)
+                    visit(getattr(st, "orelse", []) or [])
+                elif isinstance(st, _a.Try):
+                    visit(st.body)
+                    for h in st.handlers:
+                        visit(h.body)
+                    visit(st.orelse)
+                    visit(st.finalbody)
+        visit(tree.body)
+        return names
+
+    @staticmethod
+    def _lane_identifiers(tree) -> Set[str]:
+        import ast as _a
+        ids: Set[str] = set()
+        for n in _a.walk(tree):
+            if isinstance(n, _a.Name):
+                ids.add(n.id)
+            elif isinstance(n, _a.Attribute):
+                ids.add(n.attr)
+            elif isinstance(n, (_a.FunctionDef, _a.AsyncFunctionDef, _a.ClassDef)):
+                ids.add(n.name)
+            elif isinstance(n, _a.arg):
+                ids.add(n.arg)
+            elif isinstance(n, _a.alias):
+                ids.add(n.name.split(".")[-1])
+                if n.asname:
+                    ids.add(n.asname)
+            elif isinstance(n, _a.keyword) and n.arg:
+                ids.add(n.arg)
+        return ids
+
+    _LANE_STD_MODS = ("math", "random", "os", "sys", "re", "json", "time", "itertools", "collections", "functools",
+                      "string", "datetime", "heapq", "bisect", "copy", "operator", "statistics", "decimal", "fractions")
+    _LANE_SIG_WORDS_RE = re.compile(r"param|argument|argumento|signature|firma|par[aá]metro", re.I)
+
+    @staticmethod
+    def _lane_customs(originals: Dict[str, str], proposed: Dict[str, str], user_input: str = "") -> Tuple[Dict[str, str], List[str], str]:
+        """ADUANA (0 llamadas): arregla en Python lo mecanico antes de validar.
+        Devuelve (proposed_arreglado, notas, motivo_rechazo). Se apaga con SOVNODE_LANE_CUSTOMS=0."""
+        import ast as _a
+        if os.environ.get("SOVNODE_LANE_CUSTOMS", "1") == "0":
+            return proposed, [], ""
+        notas: List[str] = []
+        out: Dict[str, str] = {}
+        for name, txt in proposed.items():
+            t = txt
+            # 1) vallas ``` sueltas al principio/final
+            lines = t.split("\n")
+            while lines and lines[0].strip().startswith("```"):
+                lines.pop(0)
+            while lines and lines[-1].strip() in ("```", ""):
+                if lines[-1].strip() == "```":
+                    lines.pop()
+                    notas.append("%s: valla ``` sobrante quitada" % name)
+                else:
+                    lines.pop()
+            t2 = "\n".join(lines) + "\n"
+            if t2 != t and t2.strip() != t.strip():
+                notas.append("%s: valla ``` inicial quitada" % name)
+            t = t2
+            # 2) sangria: si no compila, probar tabs -> 4 espacios
+            try:
+                _a.parse(t)
+            except (SyntaxError, TabError):
+                alt = t.expandtabs(4)
+                if alt != t:
+                    try:
+                        _a.parse(alt)
+                        t = alt
+                        notas.append("%s: tabuladores convertidos a espacios" % name)
+                    except (SyntaxError, TabError):
+                        pass
+            # 3) imports de la libreria estandar que faltan
+            try:
+                tree = _a.parse(t)
+            except (SyntaxError, TabError):
+                out[name] = t
+                continue
+            bound = set()
+            for n in _a.walk(tree):
+                if isinstance(n, _a.Name) and isinstance(n.ctx, (_a.Store, _a.Del)):
+                    bound.add(n.id)
+                elif isinstance(n, _a.arg):
+                    bound.add(n.arg)
+                elif isinstance(n, (_a.FunctionDef, _a.AsyncFunctionDef, _a.ClassDef)):
+                    bound.add(n.name)
+                elif isinstance(n, (_a.Import, _a.ImportFrom)):
+                    for al in n.names:
+                        bound.add((al.asname or al.name).split(".")[0])
+                elif isinstance(n, _a.ExceptHandler) and n.name:
+                    bound.add(n.name)
+            usados = {n.value.id for n in _a.walk(tree) if isinstance(n, _a.Attribute) and isinstance(n.value, _a.Name)}
+            faltan = [m for m in Orchestrator._LANE_STD_MODS if m in usados and m not in bound]
+            if faltan:
+                body = tree.body
+                pos = 0
+                for i, n in enumerate(body):
+                    if i == 0 and isinstance(n, _a.Expr) and isinstance(getattr(n, "value", None), _a.Constant) and isinstance(n.value.value, str):
+                        pos = n.end_lineno
+                    elif isinstance(n, (_a.Import, _a.ImportFrom)):
+                        pos = n.end_lineno
+                    elif isinstance(n, _a.ImportFrom) or (isinstance(n, _a.Expr) and i == 0):
+                        pos = n.end_lineno
+                    else:
+                        break
+                ls = t.split("\n")
+                ls[pos:pos] = ["import %s" % m for m in faltan]
+                t = "\n".join(ls)
+                notas.append("%s: import(s) agregado(s): %s" % (name, ", ".join(faltan)))
+            out[name] = t
+        # 4) firmas: parametros que antes existian y ahora rompen a quien llamaba
+        if not Orchestrator._LANE_SIG_WORDS_RE.search(user_input or ""):
+            def _firmas(tree):
+                res = {}
+                for n in tree.body:
+                    fs = []
+                    if isinstance(n, (_a.FunctionDef, _a.AsyncFunctionDef)):
+                        fs = [(n.name, n)]
+                    elif isinstance(n, _a.ClassDef):
+                        fs = [("%s.%s" % (n.name, m.name), m) for m in n.body if isinstance(m, (_a.FunctionDef, _a.AsyncFunctionDef))]
+                    for q, f in fs:
+                        pos = [x.arg for x in f.args.posonlyargs + f.args.args]
+                        req = len(pos) - len(f.args.defaults)
+                        res[q] = (pos, req, f.args.vararg is not None)
+                return res
+            for name, t in out.items():
+                if name not in originals:
+                    continue
+                try:
+                    a, b = _firmas(_a.parse(originals[name])), _firmas(_a.parse(t))
+                except SyntaxError:
+                    continue
+                for q, (pos_o, req_o, va_o) in a.items():
+                    if q not in b:
+                        continue
+                    pos_n, req_n, va_n = b[q]
+                    if req_n > req_o:
+                        return out, notas, ("%s: function %s now requires %d positional argument(s) instead of %d, which breaks existing callers; "
+                                            "keep the old signature (give new parameters a default value)" % (name, q, req_n, req_o))
+                    if len(pos_n) < len(pos_o) and not va_n:
+                        return out, notas, ("%s: function %s lost parameters (%s), which breaks existing callers; keep the old signature"
+                                            % (name, q, ", ".join(pos_o[len(pos_n):])))
+        return out, notas, ""
+
+    def _lane_validate(self, originals: Dict[str, str], proposed: Dict[str, str], user_input: str) -> Tuple[Dict[str, str], str]:
+        """(archivos_cambiados_validos, motivo_de_rechazo). motivo vacio = todo bien."""
+        import ast as _a
+        proposed, self._lane_customs_notes, _mot_aduana = self._lane_customs(originals, proposed, user_input)
+        if _mot_aduana:
+            return {}, _mot_aduana
+        changed: Dict[str, str] = {}
+        for name, new in proposed.items():
+            if name not in originals:
+                return {}, "the file '%s' does not exist in the project (do not create new files)" % name
+            if new.strip() != originals[name].strip():
+                changed[name] = new
+        if not changed:
+            return {}, "no file was actually changed"
+        if len(changed) > self._LANE_MAX_CHANGED:
+            return {}, "too many files changed (%d)" % len(changed)
+        trees: Dict[str, Any] = {}
+        for name, txt in {**originals, **changed}.items():
+            try:
+                trees[name] = _a.parse(txt)
+            except SyntaxError as e:
+                return {}, "syntax error in %s: %s (line %s)" % (name, e.msg, e.lineno)
+        for name, new in changed.items():
+            old = originals[name]
+            if len(old) > 400 and len(new) < 0.5 * len(old):
+                return {}, "%s looks truncated (much shorter than the original); return the COMPLETE file" % name
+        # definiciones (def/class de primer nivel) que desaparecen sin que el pedido hable de eliminar/renombrar
+        def _defs(tree):
+            return {n.name for n in tree.body if isinstance(n, (_a.FunctionDef, _a.AsyncFunctionDef, _a.ClassDef))}
+        _quitadas = []
+        for n in changed:
+            _quitadas += sorted(_defs(_a.parse(originals[n])) - _defs(trees[n]))
+        if _quitadas and not self._LANE_REMOVAL_RE.search(user_input or ""):
+            return {}, "your reply removed these definitions that the request did not ask to remove: %s. Keep them." % ", ".join(_quitadas[:6])
+        # nombres que existian y ya no existen, y alguien mas los sigue usando
+        def modname(n):
+            return os.path.splitext(os.path.basename(n))[0]
+        before = {modname(n): self._lane_defined_names(_a.parse(t)) for n, t in originals.items()}
+        after = {modname(n): self._lane_defined_names(trees[n]) for n in originals}
+        removed = {m: before[m] - after.get(m, set()) for m in before}
+        for fname, tree in trees.items():
+            for node in _a.walk(tree):
+                if isinstance(node, _a.ImportFrom) and node.level == 0 and node.module in removed:
+                    for al in node.names:
+                        if al.name in removed[node.module]:
+                            return {}, "%s imports '%s' from %s, but %s no longer defines it" % (fname, al.name, node.module, node.module)
+                if isinstance(node, _a.Attribute) and isinstance(node.value, _a.Name) and node.value.id in removed \
+                        and node.attr in removed[node.value.id]:
+                    return {}, "%s uses %s.%s, which no longer exists" % (fname, node.value.id, node.attr)
+        m = self._LANE_RENAME_RE.search(user_input or "")
+        if m and m.group(1) != m.group(2):
+            old_n, new_n = m.group(1), m.group(2)
+            left = [n for n, t in trees.items() if old_n in self._lane_identifiers(t)]
+            if left:
+                return {}, "'%s' still appears in: %s (the rename must cover every file)" % (old_n, ", ".join(left))
+            if not any(new_n in self._lane_identifiers(t) for t in trees.values()):
+                return {}, "the new name '%s' does not appear anywhere" % new_n
+        return changed, ""
+
+    @staticmethod
+    def _lane_build_edits(old: str, new: str) -> List[Dict[str, str]]:
+        """Cambios minimos (old_str/new_str unicos) entre dos versiones; si no se puede, reemplazo del archivo completo."""
+        import difflib
+        a = old.splitlines(True)
+        b = new.splitlines(True)
+        sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
+        edits: List[Dict[str, str]] = []
+        prev_end = 0
+        for grp in sm.get_grouped_opcodes(2):
+            i1, i2, j1, j2 = grp[0][1], grp[-1][2], grp[0][3], grp[-1][4]
+            i1 = max(i1, prev_end)
+            j1 = j1 + (i1 - grp[0][1])
+            old_s, new_s = "".join(a[i1:i2]), "".join(b[j1:j2])
+            tries = 0
+            while old.count(old_s) != 1 and tries < 25:
+                if i1 - 1 >= prev_end and j1 - 1 >= 0 and a[i1 - 1] == b[j1 - 1]:
+                    i1 -= 1
+                    j1 -= 1
+                elif i2 < len(a) and j2 < len(b) and a[i2] == b[j2]:
+                    i2 += 1
+                    j2 += 1
+                else:
+                    break
+                old_s, new_s = "".join(a[i1:i2]), "".join(b[j1:j2])
+                tries += 1
+            if old.count(old_s) != 1 or not old_s:
+                return [{"old_str": old, "new_str": new}]
+            edits.append({"old_str": old_s, "new_str": new_s})
+            prev_end = i2
+        return edits or [{"old_str": old, "new_str": new}]
+
+    def _single_shot_lane(self, user_input: str, effective_lang: str, active_model: str, log_cb=None, turn_id=None) -> Optional[str]:
+        """Carril de tiro unico (SOVNODE_SINGLESHOT=1, apagado por defecto). Devuelve el texto de una llamada edit_file ya
+        validada (las del resto de archivos quedan en self._claude_extra_tool_calls, que el bucle ejecuta en la misma
+        pasada), o None para seguir por el camino normal. Nunca lanza."""
+        try:
+            # 25 nov: (ver abajo: revertido a apagado por defecto).
+            # SOVNODE_SINGLESHOT=0 lo apaga siempre, =1 lo enciende siempre.
+            # 25 nov (noche): REVERTIDO a apagado. `editar` fallo 0/7 con carril y paso 4/4 sin el (el modelo agrega un
+            # parametro obligatorio a una funcion existente y rompe a sus llamadores). Se enciende con SOVNODE_SINGLESHOT=1.
+            # 25 nov (noche, a pedido del usuario, para probarlo en la app): encendido por defecto SOLO con Claude.
+            # SOVNODE_SINGLESHOT=0 lo apaga. Regresion de 78 con carril: 76 de 78 (ver 2.20).
+            _def_lane = "1" if str(getattr(self, "cloud_provider", "")) == str(self.CLOUD_PROVIDER_ANTHROPIC) else "0"
+            if os.environ.get("SOVNODE_SINGLESHOT", _def_lane).strip() != "1":
+                return None
+            if not (self.cloud_backend_enabled and self.cloud_api_key):
+                return None
+            if str(getattr(self, "cloud_provider", "")) not in (str(self.CLOUD_PROVIDER_GEMINI), str(self.CLOUD_PROVIDER_ANTHROPIC)):
+                return None   # 22 nov: ahora tambien Claude (sigue apagado por defecto: SOVNODE_SINGLESHOT=1)
+            if self._local_profile_active() or not self._workspace_tools_are_enabled():
+                return None
+            if getattr(self, "_turn_no_write_tools", False):
+                return None
+            # 22 nov (regresion 'bug', Haiku 5.5): el carril "corrigio" una division entre cero quitando la division y
+            # cambio el resultado (0/3 con carril, 3/3 sin el). Corregir bugs necesita el camino normal (revision y
+            # pruebas), no una sola llamada. Solo frases en espanol; el 'Fix the code' de ejercicios en ingles sigue.
+            # SOVNODE_LANE_SKIP_BUGFIX=0 lo desactiva.
+            if os.environ.get("SOVNODE_LANE_SKIP_BUGFIX", "1") != "0" and re.search(
+                    r"\b(?:bug|corrig\w*|arregl\w*|falla(?:n)?|se\s+rompe|no\s+funciona|traceback)\b", user_input or "", re.I):
+                return None
+            # 24 nov (regresion 'bots_mas_rapidos', Haiku 5.5): pedido corto y relativo ("haz los bots mas rapidos") ->
+            # con carril 0/4 (cambio la logica en vez de la velocidad), sin carril 3/3 (lee el archivo antes). Los pedidos
+            # cortos con un comparativo (mas/menos) y sin cifras van por el camino normal. SOVNODE_LANE_SKIP_VAGUE=0 lo apaga.
+            _ui = user_input or ""
+            if (os.environ.get("SOVNODE_LANE_SKIP_VAGUE", "1") != "0" and len(_ui.split()) <= 10
+                    and re.search(r"\b(?:m[a\u00e1]s|menos|more|less|faster|slower|bigger|smaller)\b", _ui, re.I)
+                    and not re.search(r"\d", _ui)):
+                return None
+            import ast as _a
+            import local_edit as LE
+            root = str(self.tools.sandbox.root_dir)
+            files: List[str] = []
+            for dp, dn, fn in os.walk(root):
+                dn[:] = [d for d in dn if not d.startswith(".") and d not in ("__pycache__", "node_modules", "venv", ".venv")]
+                for f in fn:
+                    files.append(os.path.relpath(os.path.join(dp, f), root).replace("\\", "/"))
+                if len(files) > 300:
+                    return None
+            pys = sorted(f for f in files if f.lower().endswith(".py"))
+            otros = [f for f in files if re.search(r"\.(?:js|jsx|mjs|ts|tsx|html?|css|java|c|cpp|cs|go|rs|lua|php|rb|kt|swift)$", f, re.I)]
+            multi = bool(self._MULTI_TARGET_RE.search(user_input or "")) or self._is_project_edit_request(user_input)
+            target = LE.find_target_file(user_input, files, strict=False)
+            # CREAR archivos no es de este carril: si el pedido nombra un archivo que no existe, o pide crear sin apuntar a uno existente
+            _base = {os.path.basename(f).lower() for f in files}
+            _nombrados = re.findall(r"[\w.-]+\.(?:py|pyw|js|jsx|ts|tsx|html?|css|json|md|txt|java|c|cpp|cs|go|rs|lua|rb|php|sh|bat|ya?ml|toml|csv)\b", user_input or "", re.I)
+            # Solo es "crear" si NINGUN archivo nombrado existe. Un ejercicio puede mencionar archivos ajenos
+            # (p. ej. el archivo de tests) y aun asi ser una edicion del que SI existe.
+            if _nombrados and not any(os.path.basename(n).lower() in _base for n in _nombrados):
+                return None
+            if not target and re.search(r"\b(?:crea\w*|create|genera\w*|generate|nuevo\s+archivo|new\s+file|escribe\s+un\s+(?:programa|archivo|script))\b", user_input or "", re.I):
+                return None
+            if multi:
+                scope = pys
+                if len(scope) < 2 or len(scope) > self._LANE_MAX_FILES or otros:
+                    return None
+            else:
+                if not target and len(pys) == 1 and not otros:
+                    target = pys[0]
+                if not target or not target.lower().endswith(".py"):
+                    return None
+                scope = [target]
+            originals: Dict[str, str] = {}
+            total = 0
+            for f in scope:
+                src = self._read_workspace_file_full(f)
+                if not src or len(src) > self._LANE_MAX_FILE_CHARS:
+                    return None
+                try:
+                    _a.parse(src)
+                except SyntaxError:
+                    return None
+                total += len(src)
+                originals[f] = src
+            if total > self._LANE_MAX_TOTAL_CHARS:
+                return None
+            en = effective_lang == "English"
+            _bloques = total > self._LANE_WHOLE_MAX_CHARS
+            system = (self._LANE_SYSTEM_BLOCKS if _bloques else self._LANE_SYSTEM) + (
+                " Write the summary sentence in English." if en else
+                " Escribe la frase de resumen en español, de tú (nunca voseo), con palabras simples."
+            )
+            bloques = "\n\n".join("FILE: %s\n```python\n%s\n```" % (n, t.rstrip("\n")) for n, t in originals.items())
+            prompt = "%s\n\n####\n\nProject files (%d):\n\n%s" % (user_input.strip(), len(originals), bloques)
+
+            def _llamar(pr):
+                self._no_tools_once = True
+                self._lexical_guard._passthrough = True
+                try:
+                    r, _e, _d = self._call_llm_raw(pr, target_model=active_model, lang_override=effective_lang,
+                                                   system_override=system, num_predict_override=8192,
+                                                   log_cb=log_cb, perf_label="SingleShot")
+                finally:
+                    self._no_tools_once = False
+                    self._lexical_guard._passthrough = False
+                return str(r)
+
+            def _evaluar(texto):
+                if _bloques:
+                    prop, err = self._lane_apply_blocks(originals, texto)
+                    if err:
+                        return {}, err
+                    return self._lane_validate(originals, prop, user_input)
+                prop = self._lane_parse_files(texto)
+                if not prop and len(originals) == 1:
+                    bl = re.findall(r"```[a-zA-Z]*\n(.*?)\n```", texto or "", re.S)
+                    if bl:
+                        prop = {next(iter(originals)): max(bl, key=len) + "\n"}
+                if not prop:
+                    return {}, "no file found in the exact FILE format"
+                return self._lane_validate(originals, prop, user_input)
+
+            txt = _llamar(prompt)
+            if txt.lstrip().startswith("[ERROR"):
+                return None
+            changed, motivo = _evaluar(txt)
+            _txt1, _motivo1 = txt, motivo
+            if not changed:
+                if log_cb:
+                    log_cb("[CARRIL UNICO] respuesta no usable (%s); 1 reintento" % motivo)
+                txt = _llamar(prompt + "\n\nYour previous reply was rejected: " + motivo +
+                              ". Reply again with the complete corrected file(s) in the exact format.")
+                if txt.lstrip().startswith("[ERROR"):
+                    return None
+                changed, motivo = _evaluar(txt)
+                if not changed:
+                    if log_cb:
+                        log_cb("[CARRIL UNICO] sigue sin servir (%s); camino normal" % motivo)
+                    with contextlib.suppress(Exception):
+                        _ld = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "logs")
+                        os.makedirs(_ld, exist_ok=True)
+                        with open(os.path.join(_ld, "carril_ultimo_fallo.txt"), "a", encoding="utf-8") as _fh:
+                            _fh.write("=" * 70 + "\nPEDIDO: %s\nARCHIVOS: %s\nMODO: %s\n\n--- RESPUESTA 1 (rechazada: %s) ---\n%s\n\n"
+                                      "--- RESPUESTA 2 (rechazada: %s) ---\n%s\n\n" % (
+                                          user_input, ", ".join(originals), "bloques" if _bloques else "archivo completo",
+                                          _motivo1, _txt1, motivo, txt))
+                    return None
+            calls = [{"tool": "edit_file", "parameters": {"path": n, "edits": self._lane_build_edits(originals[n], t)}}
+                     for n, t in changed.items()]
+            cola = re.sub(r"```.*?```", "", txt, flags=re.S).strip()
+            cola = re.sub(r"<<<\s*BUSCAR\s*>>>.*?<<<\s*FIN\s*>>>", "", cola, flags=re.S)
+            cola = re.sub(r"^FILE:.*$", "", cola, flags=re.M).strip()
+            resumen = cola.splitlines()[-1].strip()[:300] if cola else ""
+            lista = ", ".join("`%s`" % n for n in changed)
+            if en:
+                pre = ("I'll update %s: %s" % (lista, resumen)) if resumen else "I'll update %s with the change you asked for." % lista
+            else:
+                pre = ("Voy a actualizar %s: %s" % (lista, resumen)) if resumen else "Voy a actualizar %s con el cambio que pediste." % lista
+            if len(pre) < 70:
+                pre += (" I keep the rest of the code as it was." if en else " Dejo el resto del código como estaba.")
+            self._claude_extra_tool_calls = calls[1:]
+            if len(calls) > 1:
+                self._lane_multi_turn = turn_id
+            if log_cb:
+                for _nt in (getattr(self, "_lane_customs_notes", None) or []):
+                    log_cb("[ADUANA] %s" % _nt)
+                log_cb("[CARRIL UNICO] %d archivo(s) validados: %s" % (len(calls), ", ".join(changed)))
+            return pre + "\n\n```json\n" + json.dumps(calls[0], ensure_ascii=False) + "\n```"
+        except Exception as e:
+            if log_cb:
+                with contextlib.suppress(Exception):
+                    log_cb("[CARRIL UNICO] error interno, camino normal: %r" % (e,))
+            return None
+
+
+    def _project_lane(self, user_input: str, effective_lang: str, active_model: str, log_cb=None, turn_id=None) -> Optional[str]:
+        """Carril de PROYECTO (ENCENDIDO por defecto desde el 27 nov; SOVNODE_PROJECT_LANE=0 lo apaga): pedido grande de crear desde cero ->
+        1 llamada con plan + codigo completo, Python revisa (compila, nombres, imports, ejecucion sin ventana) y solo si falla
+        hay una 2a llamada con el error exacto. Devuelve texto con tool-calls write_file, o None (camino normal). Nunca lanza."""
+        try:
+            if os.environ.get("SOVNODE_PROJECT_LANE", "1").strip() != "1":
+                return None
+            import project_lane as PL
+            _i_adj = self._pos_adjunto(user_input)
+            _adjuntos = user_input[_i_adj:] if _i_adj >= 0 else ""
+            if _adjuntos:   # los detectores (3D, juego, panel...) miran SOLO lo que escribio el usuario, no el texto del archivo adjunto; el modelo si recibe el adjunto
+                user_input = user_input[:_i_adj]
+            if not (self.cloud_backend_enabled and self.cloud_api_key):
+                PL.traza("sale: sin nube/clave"); return None
+            if str(getattr(self, "cloud_provider", "")) != str(self.CLOUD_PROVIDER_ANTHROPIC):
+                PL.traza("sale: proveedor %r" % (getattr(self, "cloud_provider", None),)); return None
+            # 30-nov: con el workspace APAGADO el carril tambien corre (misma generacion: plan + criterios + codigo completo + revision,
+            # tope 48000), pero NO escribe archivos: devuelve el codigo como bloques de chat. Antes el chat usaba el camino normal, con
+            # un "techo duro" de salida que le pedia recortar funciones. Apagar: SOVNODE_LANE_CHAT=0.
+            _chat = not self._workspace_tools_are_enabled()
+            if self._local_profile_active() or (_chat and os.environ.get("SOVNODE_LANE_CHAT", "1") != "1") or (not _chat and getattr(self, "_turn_no_write_tools", False)):
+                PL.traza("sale: perfil local=%s herramientas=%s sin_escritura=%s" % (self._local_profile_active(), self._workspace_tools_are_enabled(), getattr(self, "_turn_no_write_tools", False))); return None
+            root = str(self.tools.sandbox.root_dir)
+            existentes = []
+            for dp, dn, fn in os.walk(root):
+                dn[:] = [d for d in dn if not d.startswith(".") and d not in ("__pycache__", "node_modules", "venv", ".venv")]
+                existentes += [os.path.relpath(os.path.join(dp, f), root).replace("\\", "/") for f in fn]
+                if len(existentes) > 400:
+                    break
+            try:
+                import libreta as _LB
+                _rec = _LB.recientes(root)
+            except Exception:
+                _LB = None
+                _rec = []
+            _ent = _rec[0] if _rec else None
+            if _chat:   # sin workspace no hay archivos que editar: solo el camino de CREAR
+                existentes, _rec, _LB, _ent = [], [], None, None
+            _mk = re.search(r"\[Archivo objetivo:\s*([^\]]+)\]", user_input)
+            if _mk:                                   # el usuario eligio el archivo en el panel "¿a cual te refieres?"
+                _tg0 = _mk.group(1).strip()
+                user_input = re.sub(r"\s*\[Archivo objetivo:[^\]]*\]", "", user_input).strip()
+                if _tg0 in existentes and os.environ.get("SOVNODE_EDIT_LANE", "1") == "1":
+                    PL.traza("archivo objetivo elegido: %s" % _tg0)
+                    _e0 = next((e for e in _rec if e.get("archivo") == _tg0), None)
+                    _c0 = _LB.contexto_texto(_e0) if (_LB and _e0) else ""
+                    _r0 = self._edit_lane(user_input + _adjuntos + (("\n" + _c0) if _c0 else ""), effective_lang, active_model, log_cb, turn_id, _tg0, root)
+                    if _r0 is not None:
+                        return _r0
+                    return None
+            _nom = _LB.nombrado(root, user_input) if _LB is not None else None
+            if _nom:                                   # el mensaje nombra un archivo reciente: ese es el objetivo
+                _ent = _nom
+            _ult = (_ent or {}).get("archivo") or getattr(self, "_ultimo_archivo_lane", None)
+            _ajuste = bool(getattr(self, "_turno_ajuste", False))
+            if (_ult and _ult in existentes and (PL.es_seguimiento(user_input) or _ajuste) and _LB is not None):
+                _amb = _LB.ambiguo(root, user_input)
+                if len(_amb) >= 2 and not _adjuntos:
+                    return self._texto_duda([e["archivo"] for e in _amb], effective_lang)
+            if (_ult and _ult in existentes and os.environ.get("SOVNODE_EDIT_LANE", "1") == "1" and (PL.es_seguimiento(user_input) or _ajuste)):
+                PL.traza("seguimiento: se aplica a %s" % _ult)
+                if log_cb:
+                    log_cb("[SEGUIMIENTO] tu mensaje se aplica al ultimo archivo: %s" % _ult)
+                _ctx = _LB.contexto_texto(_ent) if (_LB and _ent) else ""
+                _r_seg = self._edit_lane(user_input + _adjuntos + (("\n" + _ctx) if _ctx else ""), effective_lang, active_model, log_cb, turn_id, _ult, root)
+                if _r_seg is not None:
+                    return _r_seg
+                PL.traza("seguimiento: sin resultado valido, se sigue por el camino normal")
+                return None
+            if os.environ.get("SOVNODE_EDIT_LANE", "1") == "1":
+                _cands = []
+                for _r in existentes:
+                    if _r.lower().endswith((".html", ".htm", ".py")):
+                        try:
+                            _cands.append((_r, os.path.getmtime(os.path.join(root, _r))))
+                        except OSError:
+                            pass
+                _tg = PL.objetivo_edicion(user_input, _cands)
+                if _tg:
+                    PL.traza("carril de EDICION: objetivo %s" % _tg)
+                    _r_edit = self._edit_lane(user_input + _adjuntos, effective_lang, active_model, log_cb, turn_id, _tg, root)
+                    if _r_edit is not None:
+                        return _r_edit
+                    PL.traza("edicion: sin resultado valido, se sigue por el camino normal")
+                    return None
+            _grande = PL.es_pedido_grande(user_input, existentes)
+            if not _grande and not _adjuntos and os.environ.get("SOVNODE_EDITAR_AUTO", "0") == "1":   # 2-dic: carril de edicion de proyectos de varios archivos (mapa / todo + apariciones); apagado por defecto
+                try:
+                    import editar_auto_lane as _EA
+                    _r_ea = _EA.ejecutar(self, user_input, effective_lang, active_model, log_cb, turn_id, root, existentes)
+                except Exception as _ea_e:
+                    PL.traza("editar-auto: fallo %r" % (_ea_e,)); _r_ea = None
+                if _r_ea is not None:
+                    return _r_ea
+            if (not _grande and os.environ.get("SOVNODE_CLASIF", "1") == "1"
+                    and (PL.parece_pedido(user_input) or (_rec and PL.posible_seguimiento(user_input)))):
+                _tipo, _arch = self._clasificar_pedido(user_input, existentes, effective_lang, active_model, log_cb, recientes=_rec)
+                if _tipo == "crear":
+                    _grande = True
+                elif _tipo == "duda" and isinstance(_arch, list) and not _adjuntos:
+                    return self._texto_duda(_arch, effective_lang)
+                elif _tipo == "editar" and _arch and os.environ.get("SOVNODE_EDIT_LANE", "1") == "1":
+                    PL.traza("clasificador: EDITAR %s" % _arch)
+                    _e1 = next((e for e in _rec if e.get("archivo") == _arch), None)
+                    _c1 = _LB.contexto_texto(_e1) if (_LB and _e1) else ""
+                    _r_edit = self._edit_lane(user_input + _adjuntos + (("\n" + _c1) if _c1 else ""), effective_lang, active_model, log_cb, turn_id, _arch, root)
+                    if _r_edit is not None:
+                        return _r_edit
+                    return None
+            if not _grande:
+                PL.traza("sale: no es pedido grande"); return None
+            PL.traza("ENTRA al carril")
+            if log_cb:
+                log_cb("[PROYECTO] escribiendo el proyecto en una sola llamada al modelo (una pagina 3D suele tardar 30-60 s)")
+            en = effective_lang == "English"
+            _web = PL.es_pedido_web(user_input)
+            if not _web and PL.es_juego_simple_html(user_input):
+                _web = True   # juego 2D simple sin lenguaje nombrado: pagina HTML con canvas (se abre sin instalar nada)
+                PL.traza("juego simple sin lenguaje: se hace como HTML")
+            _web_modelo = False
+            if not _web:   # las reglas de palabras no la reconocieron: una llamada minima decide (el modelo entiende "pagina sobre X", "sitio para mi negocio"...)
+                _wm, _wmot = self._es_pagina_web_modelo(user_input, effective_lang)
+                if _wm is True:
+                    _web = True
+                    _web_modelo = True
+                    PL.traza("clasificador (modelo): es una pagina web - %s" % _wmot)
+                    if log_cb:
+                        log_cb("[CLASIFICADOR] el modelo decidio: pagina web (%s)" % _wmot)
+                elif _wm is False and log_cb:
+                    log_cb("[CLASIFICADOR] el modelo decidio: no es pagina web (%s)" % _wmot)
+            system = (PL.SYSTEM_WEB_EN if en else PL.SYSTEM_WEB_ES) if _web else (PL.SYSTEM_EN if en else PL.SYSTEM_ES)
+            _kit_guia = ""
+            _pt = {"prev": len(system), "l": [("base", len(system))]}   # VISIBLE: cuantos caracteres aporta cada guia al prompt
+            def _mk(n, s_):
+                _pt["l"].append((n, len(s_) - _pt["prev"])); _pt["prev"] = len(s_)
+            if _web:
+                if PL.es_pedido_3d(user_input) or PL.es_pedido_natura(user_input):   # el prompt base prohibe CDN; un pedido three.js lo necesita
+                    system = system.replace("sin librerias externas ni CDN", "three.js solo por CDN (import map o script) como pide el usuario, sin otras librerias").replace("no external libraries or CDN", "three.js only via CDN (import map or script) as the user asks, no other libraries")
+                system += PL.pista_3d_html(user_input, "x.html")
+                system += PL.pista_natura(user_input, en)
+                _mk("3d+natura", system)
+                if not _adjuntos:   # sin datos del usuario: si el tema es algo especifico que no conoce, pide los datos en vez de inventar
+                    system += PL.pista_datos(en)
+                    _mk("pide_datos", system)
+                with contextlib.suppress(Exception):
+                    _dw = PL.diseno_web(user_input, en, forzar=_web_modelo)
+                    if _dw:
+                        if "[KIT WEB DE SOVNODE]" in _dw:   # guia del kit: va al FINAL del prompt de sistema (lo ultimo que se lee) y el resto se coordina con ella
+                            _kit_guia = _dw
+                            system = PL.adaptar_base_kit(system, en)
+                            _mk("base_adaptada_al_kit", system)
+                        else:
+                            system += _dw
+                            _mk("diseno_largo", system)
+                        PL.traza("guia de diseno web anadida al prompt")
+            with contextlib.suppress(Exception):
+                system += _guia_codigo(user_input, effective_lang)
+            _mk("guia_codigo", system)
+            _guia = _estilo_guia(user_input, effective_lang, ayudas_ok=not _chat)   # en chat no existe juego_ayudas.py para el usuario
+            if _guia and _web and PL.guia_arte_juego(user_input, en):   # 2-dic: juego HTML con el kit de arte: la guia de pygame (juego_ayudas.py) y la de "5 colores planos" lo contradecian
+                PL.traza("guia de estilo de pygame omitida: el juego es HTML y usa el kit de arte")
+                _guia = ""
+            if _guia:
+                system += _guia
+                _mk("estilo_juego", system)
+                if "juego_ayudas" in _guia:
+                    _dst = self.tools.sandbox.validate_path("juego_ayudas.py")
+                    if not _dst.exists():
+                        import shutil as _sh
+                        _sh.copyfile(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "juego_ayudas.py"), str(_dst))
+            with contextlib.suppress(Exception):
+                system += PL.presupuesto_lineas(user_input, en)
+            _mk("presupuesto_lineas", system)
+            _a3d = PL.ayudas_3d(user_input, effective_lang) if not _chat else ""   # ursina_ayudas.py tampoco existe en chat
+            if _a3d:
+                system += _a3d
+                _dst3 = self.tools.sandbox.validate_path("ursina_ayudas.py")
+                if not _dst3.exists():
+                    import shutil as _sh3
+                    _sh3.copyfile(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "ursina_ayudas.py"), str(_dst3))
+                PL.traza("ayudas 3D copiadas al workspace")
+            _arte_in = PL.arte_en_linea(user_input, effective_lang, kit=bool(_kit_guia))
+            if _web and PL.guia_arte_juego(user_input, en):   # 2-dic: el menu de arte de un juego HTML simple hablaba de pygame y juego_ayudas.py; con el kit va una direccion corta
+                _arte_in = PL.ARTE_JUEGO_DIR_EN if en else PL.ARTE_JUEGO_DIR_ES
+            if _arte_in:
+                system += _arte_in
+                _mk("arte_kit" if _kit_guia else "arte", system)
+            if _web:   # 2-dic: kit de arte para juegos 2D en canvas (ARTE.*); SovNode pega la libreria al guardar
+                with contextlib.suppress(Exception):
+                    _gaj = PL.guia_arte_juego(user_input, en)
+                    if _gaj:
+                        system += _gaj
+                        _mk("arte_juego_kit", system)
+                        PL.traza("guia del kit de arte de juegos anadida al prompt")
+            if _kit_guia:
+                system += _kit_guia
+                _mk("diseno_kit", system)
+                PL.traza("arte en linea anadido al prompt")
+            if _web and _adjuntos:   # adjunto largo: el modelo grande recibe un resumen de datos hecho del documento completo, no el recorte
+                _res_adj = self._resumir_adjunto(_adjuntos, user_input, effective_lang, log_cb)
+                if _res_adj:
+                    _adjuntos = _res_adj
+            prompt = user_input.strip() + _adjuntos
+            if _web:
+                prompt += PL.recordatorio_s3d(user_input, en)
+                if _kit_guia:
+                    prompt += PL.recordatorio_kit(en)
+                    with contextlib.suppress(Exception):   # 1-dic: direccion de diseno sorteada (va en el pedido: el sistema sigue igual y se lee de cache)
+                        _dir_txt, _dir_res = PL.direccion_creativa(user_input, en)
+                        if _dir_txt:
+                            prompt += _dir_txt
+                            if log_cb:
+                                log_cb("[DIRECCION] " + _dir_res)   # la caja S3D no es 'otra libreria' (4 de 4 veces la 1a version la ignoro)
+            _cap = int(os.environ.get("SOVNODE_PROJECT_MAXTOK", "16000"))
+            if _web:   # una pagina grande (3D, simulacion) necesita mas de 16000 tokens: con ese tope el HTML se cortaba a la mitad
+                _cap = max(_cap, int(os.environ.get("SOVNODE_PROJECT_MAXTOK_WEB", "48000")))
+
+            def _llamar(pr):
+                self._no_tools_once = True
+                self._lexical_guard._passthrough = True
+                try:
+                    r, _e, _d = self._call_llm_raw(pr, target_model=active_model, lang_override=effective_lang,
+                                                   system_override=system, num_predict_override=_cap,
+                                                   log_cb=log_cb, perf_label="ProjectLane")
+                finally:
+                    self._no_tools_once = False
+                    self._lexical_guard._passthrough = False
+                _hilo_c["v"] = (pr, str(r))
+                return str(r)
+
+            with contextlib.suppress(Exception):   # VISIBLE: el prompt exacto que recibe el modelo, para no trabajar a ciegas
+                _kit_en = ("sn-hero" in system) or ("data-sn-" in system)
+                _partes = ", ".join("%s %d" % (n_, c_) for n_, c_ in _pt["l"] if c_)
+                if log_cb:
+                    log_cb("[PROMPT] sistema %d car. (%s) | pedido %d car. | adjunto %d car. | guia del kit en el prompt: %s" % (
+                        len(system), _partes, len(prompt), len(_adjuntos), "SI" if _kit_en else "NO"))
+                _dl = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "logs", "lane_prompts")
+                os.makedirs(_dl, exist_ok=True)
+                _fl = os.path.join(_dl, time.strftime("%Y%m%d_%H%M%S") + "_prompt.json")
+                with open(_fl, "w", encoding="utf-8") as _fh:
+                    json.dump({"web": bool(_web), "chat": bool(_chat), "kit_en_prompt": _kit_en, "partes": _pt["l"], "system": system, "prompt": prompt}, _fh, ensure_ascii=False, indent=1)
+                for _vf in sorted(os.listdir(_dl))[:-20]:
+                    with contextlib.suppress(Exception):
+                        os.remove(os.path.join(_dl, _vf))
+            _hilo_c = {}
+            txt = _llamar(prompt)
+            PL.traza("respuesta 1: %d caracteres" % len(txt))
+            if txt.lstrip().startswith("[ERROR"):
+                PL.traza("sale: error de la llamada: %s" % txt[:200]); return None
+            _max_cont = int(os.environ.get("SOVNODE_PROJECT_CONTINUAR", "3"))
+            _n_cont = 0
+            while txt.count("```") % 2 == 1 and _n_cont < _max_cont:   # el ultimo bloque no se cerro: la respuesta se corto; se pide seguir
+                _n_cont += 1
+                PL.traza("respuesta cortada (bloque sin cerrar): continuacion %d de %d" % (_n_cont, _max_cont))
+                if log_cb:
+                    log_cb("[PROYECTO] la respuesta se corto; pidiendo continuar (%d/%d)" % (_n_cont, _max_cont))
+                _cola = txt[-1500:]
+                _pc = (prompt + "\n\n[Tu respuesta anterior se corto por el limite de salida. Termina el archivo: continua EXACTAMENTE desde el ultimo caracter, "
+                       "sin repetir nada, sin abrir un bloque ``` nuevo, y cierra el bloque con ``` al terminar. Final de lo ya escrito:]\n" + _cola)
+                _t2 = _llamar(_pc)
+                if _t2.lstrip().startswith("[ERROR"):
+                    break
+                txt = PL.unir_continuacion(txt, _t2)
+            if txt.count("```") % 2 == 1:
+                PL.traza("sale: sigue cortada tras %d continuaciones; camino normal" % _n_cont)
+                if log_cb:
+                    log_cb("[PROYECTO] no se pudo completar; camino normal")
+                return None
+            plan, archivos = PL.parsear(txt)
+            if _web and any(k.lower().endswith((".html", ".htm")) for k in archivos):   # el modelo a veces anade un .py "marcador": no es entregable
+                archivos = {k: v for k, v in archivos.items() if not (k.lower().endswith(".py") and len(v) < 800)}
+            try:
+                self.tools.sandbox.resumen_actual = (plan or "")[:240]
+            except Exception:
+                pass
+            PL.traza("archivos parseados: %s" % list(archivos))
+            if not archivos and "```" not in txt and len(txt.strip()) > 20:
+                PL.traza("el modelo no escribio codigo (pregunta o aclaracion): se devuelve su texto tal cual")
+                if "NECESITO DATOS" in txt[:200].upper() and os.environ.get("SOVNODE_PENDIENTE", "1") != "0":
+                    self._tarea_pendiente = {"pedido": user_input.strip(), "turno": getattr(self, "_turno_n", 0)}
+                    PL.traza("tarea pendiente guardada: espera datos para '%s'" % user_input.strip()[:80])
+                return txt.strip()
+            for _k in archivos:
+                if _k.lower().endswith((".html", ".htm", ".py")):
+                    self._ultimo_archivo_lane = _k
+                    break
+            archivos, _arr = PL.arreglar_ursina(archivos)
+            for _n in _arr:
+                PL.traza("arreglo gratis: " + _n)
+                if log_cb:
+                    log_cb("[PROYECTO] arreglo gratis: " + _n)
+            if _web:   # copia propia de S3D escrita por el modelo: se borra gratis (sin llamada de correccion) y SovNode inserta la real
+                for _kq in list(archivos):
+                    if _kq.lower().endswith((".html", ".htm")):
+                        _hq, _okq = PL.quitar_s3d_propia(archivos[_kq])
+                        if _okq:
+                            archivos[_kq] = _hq
+                            PL.traza("arreglo gratis: borre la copia propia de S3D")
+                            if log_cb:
+                                log_cb("[PROYECTO] arreglo gratis: el modelo escribio su propia copia de S3D; la borre (sin llamada extra) y uso la real")
+            if _web:   # copia propia de NATURA escrita por el modelo: se borra gratis y SovNode inserta la real
+                for _kq in list(archivos):
+                    if _kq.lower().endswith((".html", ".htm")):
+                        _hq, _okq = PL.quitar_natura_propia(archivos[_kq])
+                        if _okq:
+                            archivos[_kq] = _hq
+                            PL.traza("arreglo gratis: borre la copia propia de NATURA")
+                            if log_cb:
+                                log_cb("[PROYECTO] arreglo gratis: el modelo escribio su propia copia de NATURA; la borre (sin llamada extra) y uso la real")
+            errores, avisos = PL.verificar(archivos, extra_dir=root)
+            if _web:   # revision gratis de paginas three.js (fondo, bucle, etc.): si falla, usa la misma llamada de correccion
+                for _k, _v in archivos.items():
+                    if _k.lower().endswith((".html", ".htm")):
+                        errores = list(errores) + PL.revisar_3d_html(user_input, _v)
+                        if not errores:   # sin problemas estaticos: ejecutarla escondida y mirar la consola
+                            _rt = (getattr(self, "_revisar_ejecucion", None) or (lambda *a: None))(root, _k, PL.inyectar_libs(PL.incrustar_hermanos(_v, archivos, _k)), log_cb)
+                            if _rt:
+                                errores = list(errores) + list(_rt)
+                                if log_cb:
+                                    log_cb("[PROYECTO] la pagina da error al ejecutarse: %s" % "; ".join(_rt)[:200])
+                        errores = list(errores) + PL.falta_s3d(user_input, _v)   # problema "blando": se pide arreglar, pero no rompe nada
+            llamadas = 1
+            if errores and os.environ.get("SOVNODE_PROJECT_FIX", "1") != "0":
+                if log_cb:
+                    log_cb("[PROYECTO] la revision de Python encontro %d problema(s): %s; 1 llamada de correccion" % (len(errores), "; ".join(errores)[:300]))
+                txt2 = _llamar(PL.prompt_correccion(prompt, txt, errores))
+                llamadas = 2
+                if not txt2.lstrip().startswith("[ERROR"):
+                    _p2, arch2 = PL.parsear(txt2)
+                    arch2, _ = PL.arreglar_ursina(arch2)
+                    err2, av2 = PL.verificar(arch2, extra_dir=root)
+                    if _web:
+                        for _k2, _v2 in arch2.items():
+                            if _k2.lower().endswith((".html", ".htm")):
+                                err2 = list(err2) + PL.revisar_3d_html(user_input, _v2)
+                                if not err2:
+                                    err2 = list(err2) + list((getattr(self, "_revisar_ejecucion", None) or (lambda *a: None))(root, _k2, PL.inyectar_libs(PL.incrustar_hermanos(_v2, arch2, _k2)), log_cb) or [])
+                                err2 = list(err2) + PL.falta_s3d(user_input, _v2)
+                    # nunca cambiar una pagina que corre por una que se rompe: primero cuentan los problemas GRAVES
+                    if arch2 and PL.graves(err2) > PL.graves(errores):
+                        PL.traza("correccion descartada: tiene mas problemas graves (%s)" % "; ".join(err2)[:200])
+                        if log_cb:
+                            log_cb("[PROYECTO] la correccion rompia la pagina (%s); se conserva la version anterior" % "; ".join(err2)[:160])
+                    elif arch2 and len(err2) <= len(errores):
+                        archivos, errores, avisos, txt = arch2, err2, av2, txt2
+                        plan = plan or _p2
+            if _web and not PL.graves(errores) and getattr(self, "_ojos", None) is not None and os.environ.get("SOVNODE_OJOS", "1") != "0":   # OJOS: mirar la pagina corriendo y corregir lo visual (1 llamada)
+                for _ko, _vo in list(archivos.items()):
+                    if _ko.lower().endswith((".html", ".htm")) and "S3D" not in _vo and os.environ.get("SOVNODE_OJOS_WEB", "0") == "1" and getattr(self, "_ojos_web", None) is not None:
+                        _calw = PL.extraer_calidad(txt) or PL.extraer_calidad((_hilo_c.get("v") or ("", ""))[1])
+                        if _calw and log_cb:
+                            log_cb("[CALIDAD] lista que debe cumplir: %s" % _calw[:400])
+                        _nvo, _nto = getattr(self, "_ojos_web")(root, _ko, _vo, user_input, effective_lang, active_model, log_cb, calidad=_calw)
+                        if _nvo:
+                            archivos[_ko] = _nvo
+                        if _nto:
+                            plan = ((plan or "") + "\n\n" + _nto).strip()
+                        break
+                    if _ko.lower().endswith((".html", ".htm")) and ("three" in _vo.lower() or "<canvas" in _vo.lower()):
+                        _hc = _hilo_c.get("v") if (llamadas == 1 and not _n_cont and len(archivos) == 1) else None
+                        _calp = PL.extraer_calidad(txt) or PL.extraer_calidad((_hilo_c.get("v") or ("", ""))[1])
+                        if _calp and log_cb:
+                            log_cb("[CALIDAD] lista que debe cumplir: %s" % _calp[:400])
+                        _nvo, _nto = getattr(self, "_ojos")(root, _ko, _vo, user_input, effective_lang, active_model, log_cb,
+                                                            hilo=_hc, system_prev=system, calidad=_calp)
+                        if _nvo:
+                            archivos[_ko] = _nvo
+                        if _nto:
+                            plan = ((plan or "") + "\n\n" + _nto).strip()
+                        break
+            _motor = PL.motor_codigo(archivos) if archivos else ""
+            if (_motor and not _web and not errores and os.environ.get("SOVNODE_ART_PASS", "0") == "1"
+                    and any(k.endswith(".py") for k in archivos)):
+                try:
+                    _sys_ant = system
+                    system = PL.system_arte(_motor, effective_lang)
+                    if log_cb:
+                        log_cb("[PROYECTO] pasada de arte (%s): 1 llamada extra solo para lo visual" % _motor)
+                    txt3 = _llamar(PL.prompt_arte(prompt, archivos))
+                    system = _sys_ant
+                    if not txt3.lstrip().startswith("[ERROR"):
+                        _p3, arch3 = PL.parsear(txt3)
+                        arch3, _ = PL.arreglar_ursina(arch3)
+                        for _k, _v in archivos.items():          # archivos que el modelo no repitio se conservan
+                            arch3.setdefault(_k, _v)
+                        err3, av3 = PL.verificar(arch3, extra_dir=root)
+                        ok3, why3 = PL.aceptar_arte(archivos, arch3, errores, err3)
+                        PL.traza("arte: %s (%s)" % ("ACEPTADA" if ok3 else "RECHAZADA", why3))
+                        if log_cb:
+                            log_cb("[PROYECTO] pasada de arte %s: %s" % ("aceptada" if ok3 else "rechazada, queda la 1a version", why3))
+                        if ok3:
+                            archivos, errores, avisos = arch3, err3, av3
+                            llamadas += 1
+                            if _p3:
+                                plan = (plan or "") + ("\n" if plan else "") + ("Arte: " if not en else "Art: ") + _p3.strip()[:200]
+                    system = _sys_ant
+                except Exception as _ea:
+                    PL.traza("arte: error %r" % (_ea,))
+            if not archivos or any(("sintaxis" in e or "no se encontro" in e) for e in errores):
+                if log_cb:
+                    log_cb("[PROYECTO] no quedo un archivo valido (%s); camino normal" % "; ".join(errores)[:200])
+                return None
+            archivos = {k: (PL.inyectar_s3d(v) if k.lower().endswith((".html", ".htm")) else v) for k, v in archivos.items()}
+            archivos = {k: (PL.inyectar_libs(v) if k.lower().endswith((".html", ".htm")) else v) for k, v in archivos.items()}
+            with contextlib.suppress(Exception):   # particulas con la imagen del usuario: copia chica incrustada (file:// bloquea leer pixeles)
+                for _kk in list(archivos):
+                    if _kk.lower().endswith((".html", ".htm")):
+                        archivos[_kk] = PL.incrustar_particulas(archivos[_kk], os.path.dirname(os.path.join(root, _kk)))
+            with contextlib.suppress(Exception):   # revision conservadora: corrige solo lo seguro, avisa del resto
+                for _kk in list(archivos):
+                    if _kk.lower().endswith((".html", ".htm")):
+                        archivos[_kk], _rc, _ra = PL.revisar_pagina(archivos[_kk])
+                        if log_cb:
+                            for _x in _rc:
+                                log_cb("[REVISION PAGINA] %s: corregido: %s" % (_kk, _x))
+                            for _x in _ra:
+                                log_cb("[REVISION PAGINA] %s: aviso: %s" % (_kk, _x))
+            if _web and log_cb:
+                with contextlib.suppress(Exception):
+                    for _kk, _vv in archivos.items():
+                        if _kk.lower().endswith((".html", ".htm")):
+                            _vv0 = re.sub(r'<style id="sn-kit">.*?</style>|<script id="sn-kit-js">.*?</script>', "", _vv, flags=re.S)   # solo lo que escribio el modelo, sin el kit inyectado
+                            _ncl = len(set(re.findall(r"(?<![\w#-])sn-[a-z0-9-]+", _vv0))); _nda = len(set(re.findall(r"data-sn-[a-z-]+", _vv0)))
+                            _ius, _ides = PL.iconos_info(_vv0)
+                            _mhtml = re.search(r"<html\b[^>]*>", _vv0, re.I)
+                            _tem = re.search(r'data-sn-tema=["\']([^"\']+)', _mhtml.group(0)) if _mhtml else None
+                            _fue = re.search(r'data-sn-fuente=["\']([^"\']+)', _mhtml.group(0)) if _mhtml else None
+                            log_cb("[KIT] %s: tema %s, letra %s" % (_kk, _tem.group(1) if _tem else "propio", _fue.group(1) if _fue else "del sistema"))
+                            log_cb("[KIT] %s: usa %d clases sn- y %d atributos data-sn-; iconos del kit: %d%s; kit inyectado: %s; %d car. en total" % (
+                                _kk, _ncl, _nda, len(_ius), (" (desconocidos, se dibuja uno generico: %s)" % ", ".join(_ides)) if _ides else "", "SI" if "SNKIT v1" in _vv else "NO", len(_vv)))
+                            with contextlib.suppress(Exception):   # 4-dic: cuanto del kit entro (a medida)
+                                _ku = getattr(PL, "KIT_ULTIMO", {}) or {}
+                                if _ku.get("completo") and "SNKIT v1" in _vv:
+                                    log_cb("[KIT] a medida: %d KB de %d KB (funciones: %s)" % (_ku["medida"] // 1024, _ku["completo"] // 1024,
+                                           ", ".join(_ku.get("funciones") or []) or "ninguna"))
+            archivos, _ren = PL.nombres_propios(archivos, user_input, root)
+            for _r in _ren:
+                PL.traza("nombre: " + _r)
+                if log_cb:
+                    log_cb("[PROYECTO] nombre del archivo: %s (sin pisar archivos que ya existen)" % _r)
+            if _ren:
+                for _r in _ren:     # el resumen del modelo nombra el archivo viejo (index.html): se corrige al nombre real
+                    _viejo, _nuevo = [x.strip() for x in _r.split("->")]
+                    plan = (plan or "").replace(_viejo, _nuevo)
+                    txt = txt.replace(_viejo, _nuevo)
+                for _k in archivos:
+                    if _k.lower().endswith((".html", ".htm", ".py")):
+                        self._ultimo_archivo_lane = _k
+                        break
+            if _chat:   # workspace apagado: el codigo va al chat, sin escribir archivos
+                self._claude_extra_tool_calls = []
+                _nota_c = ""
+                if errores:
+                    _nota_c += ("\n\nOJO: Python aun ve problemas que no pude resolver: " if not en else "\n\nNOTE: Python still sees problems I could not fix: ") + "; ".join(errores)[:400]
+                if avisos:
+                    _nota_c += "\n" + "; ".join(avisos)
+                _ext_l = {"html": "html", "htm": "html", "py": "python", "js": "javascript", "css": "css", "json": "json"}
+                _bloques = []
+                for _n, _c in archivos.items():
+                    _l = _ext_l.get(_n.rsplit(".", 1)[-1].lower(), "")
+                    _bloques.append((("**%s**\n\n" % _n) if len(archivos) > 1 else "") + "```%s\n%s\n```" % (_l, _c.rstrip()))
+                _cierre_c = PL.limpiar_cierre(PL.parsear_cierre(txt))
+                if log_cb:
+                    log_cb("[PROYECTO] (chat) %d archivo(s), %d llamada(s) al modelo, errores sin resolver: %d" % (len(archivos), llamadas, len(errores)))
+                return ((PL.plan_visible(plan) or ("Voy a crear el proyecto completo." if not en else "I'll create the whole project.")) + _nota_c
+                        + "\n\n" + "\n\n".join(_bloques) + (("\n\n" + _cierre_c) if _cierre_c else ""))
+            calls = [{"tool": "write_file", "parameters": {"path": n, "content": c}} for n, c in archivos.items()]
+            self._claude_extra_tool_calls = calls[1:]
+            if len(calls) > 1:
+                self._lane_multi_turn = turn_id
+            if log_cb:
+                log_cb("[PROYECTO] %d archivo(s), %d llamada(s) al modelo, errores de Python sin resolver: %d (no incluye defectos visuales)" % (len(calls), llamadas, len(errores)))
+            nota = ""
+            if errores:
+                nota += ("\n\nOJO: Python aun ve problemas que no pude resolver: " if not en else "\n\nNOTE: Python still sees problems I could not fix: ") + "; ".join(errores)[:400]
+            if avisos:
+                nota += "\n" + "; ".join(avisos)
+            _cierre = PL.limpiar_cierre(PL.parsear_cierre(txt))
+            pre = (PL.plan_visible(plan) or ("Voy a crear el proyecto completo." if not en else "I'll create the whole project.")) + nota
+            if _cierre:
+                pre = pre + "\n\n" + _cierre
+            return pre + "\n\n```json\n" + json.dumps(calls[0], ensure_ascii=False) + "\n```"
+        except Exception as e:
+            if log_cb:
+                with contextlib.suppress(Exception):
+                    log_cb("[PROYECTO] error interno, camino normal: %r" % (e,))
+            return None
+
+
+    @staticmethod
+    def _texto_duda(archivos: List[str], lang: str) -> str:
+        lst = " / ".join(archivos[:3])
+        if lang == "English":
+            return "I'm not sure which file you mean: %s. Tell me which one (type the file name) and I'll apply it." % lst
+        return "No estoy seguro de a cuál archivo te refieres: %s. Dime cuál (escribe el nombre del archivo) y lo aplico." % lst
+
+    def _clasificar_pedido(self, user_input: str, existentes: List[str], effective_lang: str, active_model: str, log_cb=None, recientes=None):
+        """CAPA 2 de comprension: cuando la lista de palabras duda, UNA llamada minima (12 tokens de salida) pregunta al modelo
+        si el pedido es CREAR / EDITAR <archivo> / OTRO. Con cache por texto. Nunca lanza: ante cualquier fallo devuelve ('otro', None)."""
+        try:
+            import project_lane as PL
+            cache = getattr(self, "_clasif_cache", None)
+            if cache is None:
+                cache = self._clasif_cache = {}
+            _ed = [r for r in existentes if r.lower().endswith((".html", ".htm", ".py"))
+                   and not r.lower().endswith("_ayudas.py") and not os.path.basename(r).lower().startswith(("runtime_", "test_"))]
+            clave = (user_input.strip().lower(), tuple(sorted(_ed))[:12], tuple(e.get("archivo") for e in (recientes or [])))
+            if clave in cache:
+                return cache[clave]
+            sistema, pr = PL.prompt_clasificar(user_input, _ed, recientes)
+            self._no_tools_once = True
+            self._lexical_guard._passthrough = True
+            try:
+                r, _e, _d = self._call_llm_raw(pr, target_model=active_model, lang_override=effective_lang,
+                                               system_override=sistema, num_predict_override=12,
+                                               log_cb=log_cb, perf_label="Clasificador")
+            finally:
+                self._no_tools_once = False
+                self._lexical_guard._passthrough = False
+            r = str(r)
+            if r.lstrip().startswith("[ERROR"):
+                PL.traza("clasificador: error %s" % r[:120])
+                return "otro", None
+            res = PL.leer_clasificacion(r, _ed)
+            cache[clave] = res
+            PL.traza("clasificador: %r -> %s" % (r[:40], res))
+            if log_cb:
+                log_cb("[CLASIFICADOR] el modelo entendio el pedido como: %s%s" % (res[0].upper(), (" " + (" ".join(res[1]) if isinstance(res[1], list) else res[1])) if res[1] else ""))
+            return res
+        except Exception as exc:
+            try:
+                import project_lane as _PL
+                _PL.traza("clasificador fallo: %r" % (exc,))
+            except Exception:
+                pass
+            return "otro", None
+
+    def _revisar_ejecucion(self, root: str, rel: str, contenido: str, log_cb=None) -> Optional[List[str]]:
+        """Abre `contenido` (una pagina .html) escondida con el motor del navegador (revisor_pagina.py, proceso aparte) y
+        devuelve los errores de consola; [] si corre limpia; None si NO se pudo revisar (sin QtWebEngine, sin WebGL,
+        sin internet para el CDN, programa empaquetado...). None nunca debe contarse como error de la pagina."""
+        if os.environ.get("SOVNODE_RUNTIME_CHECK", "1") == "0" or getattr(sys, "frozen", False):
+            return None
+        import project_lane as PL
+        tmp = None
+        try:
+            import subprocess as _sp
+            script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "revisor_pagina.py")
+            if not os.path.exists(script):
+                return None
+            carpeta = os.path.dirname(os.path.join(str(root), rel)) or str(root)
+            tmp = os.path.join(carpeta, ".sovnode_check_%s" % os.path.basename(rel))
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(PL.inyectar_s3d(contenido))
+            kw = {}
+            if os.name == "nt":
+                kw["creationflags"] = 0x08000000          # CREATE_NO_WINDOW
+            r = _sp.run([sys.executable, script, tmp, "--segundos", os.environ.get("SOVNODE_RUNTIME_SECS", "4")],
+                        capture_output=True, text=True, timeout=45, **kw)
+            lineas = [x for x in (r.stdout or "").splitlines() if x.strip().startswith("{")]
+            if not lineas:
+                PL.traza("revision de ejecucion: sin respuesta (%s)" % (r.stderr or "")[-120:]); return None
+            d = json.loads(lineas[-1])
+            PL.traza("revision de ejecucion: ok=%s red=%s errores=%s motivo=%s" % (d.get("ok"), d.get("red"), len(d.get("errores") or []), d.get("motivo")))
+            if d.get("ok") is None or d.get("red"):
+                return None
+            if d.get("ok"):
+                return []
+            return ["error al EJECUTAR la pagina en el navegador: %s" % e for e in (d.get("errores") or [])[:4]]
+        except Exception as e:
+            PL.traza("revision de ejecucion: fallo %r" % (e,))
+            return None
+        finally:
+            if tmp:
+                with contextlib.suppress(Exception):
+                    os.remove(tmp)
+
+    def _ojos(self, root: str, rel: str, contenido: str, pedido: str, effective_lang: str, active_model: str, log_cb=None, hilo=None, system_prev=None, calidad=""):
+        """OJOS: fotografia la pagina corriendo (revisor_pagina.py --captura) y le pasa la imagen + el archivo al modelo en UNA
+        llamada: responde OK o parches visuales. Devuelve (contenido_nuevo | None, nota). Nunca lanza. SOVNODE_OJOS=0 lo apaga;
+        SOVNODE_OJOS_VUELTAS (1 por defecto: una mirada + revision gratis de Python; max 3) = cuantas correcciones como maximo."""
+        try:
+            import project_lane as PL
+            if os.environ.get("SOVNODE_OJOS", "1") == "0" or getattr(sys, "frozen", False):
+                PL.traza("ojos: apagado (SOVNODE_OJOS=0 o programa empaquetado)"); return None, ""
+            _nube = bool(getattr(self, "cloud_backend_enabled", False)) and str(getattr(self, "cloud_provider", "")).lower() == "anthropic"
+            if not (_nube or str(active_model).lower().startswith("claude") or os.environ.get("SOVNODE_OJOS_ANY", "0") == "1"):
+                PL.traza("ojos: omitido, el modelo no es Claude (%s)" % active_model); return None, ""
+            script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "revisor_pagina.py")
+            if not os.path.exists(script):
+                PL.traza("ojos: falta revisor_pagina.py"); return None, ""
+            PL.traza("ojos: mirando %s (modelo %s, hilo=%s)" % (rel, active_model, bool(hilo)))
+            if log_cb:
+                log_cb("[OJOS] abriendo la pagina escondida, sacando una captura y mirandola contra la lista de calidad")
+            import subprocess as _sp, base64 as _b64
+            en = effective_lang == "English"
+            vueltas = max(1, min(3, int(os.environ.get("SOVNODE_OJOS_VUELTAS", "2" if "haiku" in str(active_model).lower() else "1"))))   # 2a vuelta solo con Haiku (barato): con un modelo caro costaba +$0.05   # 2 (defecto) = mirar, corregir, y volver a MEDIR gratis; solo si quedan defectos medibles se vuelve a mirar con el modelo
+            _base_sys = PL.SYSTEM_EDIT_EN if en else PL.SYSTEM_EDIT_ES
+            sys_p = (PL.SYSTEM_PARCHE_EN if en else PL.SYSTEM_PARCHE_ES) + PL.pista_3d_html(pedido, rel, guia=False)   # los ojos corrigen, no modelan: sin la guia de modelado
+            _orig_sin_lib = contenido
+            contenido = PL.inyectar_s3d(contenido)
+            actual, nota, hubo = contenido, "", False
+            _medidas = ""
+            _corregidos, _pend = [], ""
+            carpeta = os.path.dirname(os.path.join(str(root), rel)) or str(root)
+            for v in range(vueltas):
+                _dm = None   # defectos medidos por codigo en ESTA vuelta (None = no se pudo medir)
+                tmp = os.path.join(carpeta, ".sovnode_check_%s" % os.path.basename(rel))
+                png = os.path.join(carpeta, ".sovnode_ojos.png")
+                try:
+                    with open(tmp, "w", encoding="utf-8") as fh:
+                        fh.write(actual)
+                    kw = {"creationflags": 0x08000000} if os.name == "nt" else {}
+                    r = _sp.run([sys.executable, script, tmp, "--segundos", os.environ.get("SOVNODE_RUNTIME_SECS", "4"), "--captura", png],
+                                capture_output=True, text=True, timeout=50, **kw)
+                    lin = [x for x in (r.stdout or "").splitlines() if x.strip().startswith("{")]
+                    d = json.loads(lin[-1]) if lin else {}
+                    if not d.get("captura_ok") or not os.path.exists(png):
+                        PL.traza("ojos: sin captura util (ok=%s captura_ok=%s motivo=%s)" % (d.get("ok"), d.get("captura_ok"), d.get("motivo")))
+                        if log_cb:
+                            log_cb("[OJOS] no se pudo sacar una captura util de la pagina; se omite la revision visual")
+                        break
+                    with open(png, "rb") as fh:
+                        img = _b64.b64encode(fh.read()).decode("ascii")
+                    _medidas = PL.texto_medidas(d.get("medidas"), en, pedido)
+                    _medidas += PL.texto_vistas(d.get("vistas"), en)
+                    _medidas += PL.texto_calidad(d.get("calidad"), en, pedido)
+                    _dm = PL.texto_calidad(d.get("calidad"), en, pedido) + "".join(PL.alertas_proporciones(pedido, d.get("medidas"), en))
+                    if "DEFECTOS YA DETECTADOS" in _medidas or "DEFECTS ALREADY DETECTED" in _medidas:
+                        _dm += " (defectos ya detectados por las medidas)"
+                    if not isinstance(d.get("calidad"), dict):
+                        _dm = None   # sin medidas no se puede afirmar que no hay defectos
+                    if _medidas:
+                        PL.traza("ojos: medidas %s" % d.get("medidas"))
+                        if log_cb:
+                            log_cb("[OJOS] medidas exactas: %s" % _medidas.split(":", 1)[-1].strip()[:300])
+                finally:
+                    for f in (tmp, png):
+                        with contextlib.suppress(Exception):
+                            os.remove(f)
+                # 2a vuelta GRATIS de verificacion: despues de corregir se vuelve a MEDIR. Si las medidas ya no ven defectos, no se gasta otra llamada al modelo.
+                if v > 0 and hubo and _dm is not None and not _dm.strip():
+                    nota = (("Revision visual: corregí %s y volví a medir la página con código: ya no hay defectos medibles (piezas flotando, sueltas o duplicadas, proporciones). No volví a mirarla con el modelo, así que lo que se ve a ojo no está verificado." % "; ".join(_corregidos)) if not en else
+                            ("Visual check: I fixed %s and measured the page again with code: no measurable defects remain (floating, loose or duplicated pieces, proportions). I did not look at it again with the model, so what it looks like is not verified." % "; ".join(_corregidos)))
+                    if log_cb:
+                        log_cb("[OJOS] segunda vuelta gratis: medidas sin defectos tras corregir; no se llama otra vez al modelo")
+                    break
+                # MISMO HILO (solo en la 1a vuelta y si el contenido es exactamente lo que escribio esa llamada): el modelo recibe su
+                # prompt anterior + lo que respondio + la captura; no se reenvia el archivo y el prefijo se lee de la cache.
+                _usar_hilo = bool(hilo) and v == 0 and os.environ.get("SOVNODE_OJOS_HILO", "1") != "0"
+                _sys_o, _prompt_o = sys_p, PL.prompt_ojos(pedido, rel, actual, en, calidad, _medidas)
+                if _usar_hilo:
+                    _sys_o = system_prev if system_prev else sys_p
+                    _fmt = "" if "<<<<<<< SEARCH" in (_sys_o or "") else (PL.SYSTEM_PARCHE_EN if en else PL.SYSTEM_PARCHE_ES)
+                    _prompt_o = PL.prompt_ojos_hilo(en, _fmt, calidad, _medidas)
+                self._no_tools_once = True
+                self._lexical_guard._passthrough = True
+                try:
+                    self._hilo_previo = [tuple(hilo)] if _usar_hilo else None
+                    txt, _e, _d = self._call_llm_raw(_prompt_o, target_model=active_model, lang_override=effective_lang,
+                                                     system_override=_sys_o, num_predict_override=int(os.environ.get("SOVNODE_EDIT_PARCHES_MAXTOK", "16000")),
+                                                     log_cb=log_cb, perf_label="Ojos+hilo" if _usar_hilo else "Ojos", images=[img])
+                finally:
+                    self._hilo_previo = None
+                    self._no_tools_once = False
+                    self._lexical_guard._passthrough = False
+                txt = str(txt)
+                if txt.lstrip().startswith("[ERROR"):
+                    PL.traza("ojos: error de la llamada"); break
+                _lista = PL.ojos_lista(txt)
+                if _lista:
+                    PL.traza("ojos: lista %s" % _lista)
+                    if log_cb:
+                        log_cb("[OJOS] lista del pedido vista en la captura: %s" % _lista[:300])
+                if PL.ojos_dice_ok(txt):
+                    PL.traza("ojos: el modelo ve la pagina bien")
+                    if log_cb:
+                        log_cb("[OJOS] el modelo miro la captura y no encontro defectos visuales claros")
+                    if hubo:
+                        nota = (("Revision visual: corregí %s y al volver a mirar la página ya no vi defectos claros." % "; ".join(_corregidos)) if not en else
+                                ("Visual check: I fixed %s and when I looked again I saw no clear defects." % "; ".join(_corregidos)))
+                    else:
+                        nota = ("Revision visual: miré la página corriendo y no vi defectos claros." if not en else "Visual check: I looked at the running page and saw no clear defects.")
+                    _pend = ""
+                    break
+                ps = PL.parsear_parches(txt)
+                if hubo and v > 0:
+                    _aun = PL.ojos_defectos(txt) or PL.ojos_lista(txt)
+                    if _aun:
+                        nota = (("Revision visual: corregí %s; al volver a mirar todavía vi: %s" % ("; ".join(_corregidos), _aun[:300])) if not en else
+                                ("Visual check: I fixed %s; looking again I still saw: %s" % ("; ".join(_corregidos), _aun[:300])))
+                if not ps:
+                    PL.traza("ojos: la respuesta no trae parches ni OK"); break
+                nuevo, fallos = PL.aplicar_parches(actual, ps)
+                if fallos or nuevo == actual:
+                    PL.traza("ojos: parches visuales no aplicables (%d fallos)" % len(fallos)); break
+                e, _a = PL.verificar({rel: nuevo}, extra_dir=root)
+                e = list(e) + PL.revisar_3d_html(pedido, nuevo)
+                if not e:
+                    _r = self._revisar_ejecucion(root, rel, nuevo, log_cb)
+                    if _r:
+                        e = list(e) + list(_r)
+                ok, why = PL.aceptar_edicion(rel, actual, nuevo, e)
+                if not ok:
+                    PL.traza("ojos: correccion visual rechazada (%s)" % why)
+                    if log_cb:
+                        log_cb("[OJOS] la correccion visual no paso la revision (%s); se conserva la version anterior" % why[:160])
+                    break
+                defectos = PL.ojos_defectos(txt)
+                actual, hubo = nuevo, True
+                _corregidos.append(defectos or ("detalles visuales" if not en else "visual details"))
+                _pend = defectos
+                # honesto: si esta fue la ultima mirada, el resultado de estos parches NO se volvio a ver
+                nota = (("Revision visual: vi %s y apliqué parches para corregirlo; " % "; ".join(_corregidos)) +
+                        ("no volví a mirar el resultado, así que no está verificado." if v == vueltas - 1 else "")) if not en else \
+                       (("Visual check: I saw %s and applied patches to fix it; " % "; ".join(_corregidos)) +
+                        ("I did not look at the result again, so it is not verified." if v == vueltas - 1 else ""))
+                PL.traza("ojos: corregido (%s)" % defectos)
+                if log_cb:
+                    log_cb("[OJOS] corregido tras mirar la captura: %s" % (defectos or "detalles visuales"))
+            return (actual if hubo else None), nota
+        except Exception as e:
+            with contextlib.suppress(Exception):
+                if log_cb:
+                    log_cb("[OJOS] error interno, se omite: %r" % (e,))
+            return None, ""
+
+    def _ojos_fotos(self, root, rel, contenido, plan_ver=None):
+        """Fotos de una pagina web normal (revisor_pagina.py --fotos): scroll de escritorio + movil, o las vistas pedidas.
+        Devuelve (imagenes_b64, etiquetas, resumen_dict) o None. Nunca lanza."""
+        try:
+            import subprocess as _sp, base64 as _b64, shutil as _sh
+            script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "revisor_pagina.py")
+            carpeta = os.path.dirname(os.path.join(str(root), rel)) or str(root)
+            tmp = os.path.join(carpeta, ".sovnode_check_%s" % os.path.basename(rel))
+            fdir = os.path.join(carpeta, ".sovnode_fotos")
+            vj = os.path.join(carpeta, ".sovnode_ver.json")
+            try:
+                import project_lane as _PL
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    fh.write(_PL.inyectar_libs(contenido))   # la escena NATURA se inserta antes de fotografiar
+                cmd = [sys.executable, script, tmp, "--segundos", os.environ.get("SOVNODE_RUNTIME_SECS", "4"), "--fotos", fdir]
+                if plan_ver:
+                    with open(vj, "w", encoding="utf-8") as fh:
+                        json.dump(plan_ver, fh)
+                    cmd += ["--ver", vj]
+                kw = {"creationflags": 0x08000000} if os.name == "nt" else {}
+                r = _sp.run(cmd, capture_output=True, text=True, timeout=70, **kw)
+                lin = [x for x in (r.stdout or "").splitlines() if x.strip().startswith("{")]
+                d = json.loads(lin[-1]) if lin else {}
+                imgs, ets = [], []
+                for f in (d.get("fotos") or []):
+                    if os.path.exists(f.get("archivo", "")):
+                        with open(f["archivo"], "rb") as fh:
+                            imgs.append(_b64.b64encode(fh.read()).decode("ascii"))
+                        ets.append(f.get("etiqueta", ""))
+                if not imgs:
+                    return None
+                return imgs, ets, d
+            finally:
+                for f in (tmp, vj):
+                    with contextlib.suppress(Exception):
+                        os.remove(f)
+                with contextlib.suppress(Exception):
+                    _sh.rmtree(fdir, ignore_errors=True)
+        except Exception:
+            return None
+
+    def _ojos_web(self, root: str, rel: str, contenido: str, pedido: str, effective_lang: str, active_model: str, log_cb=None, calidad=""):
+        """OJOS WEB: para paginas normales. Python saca capturas por scroll (escritorio + movil); el modelo mira, y si lo necesita
+        PIDE ver otra parte ('VER: #reservas'); Python la fotografia y se la devuelve. Corrige solo con parches. Tope de vistas
+        y de vueltas. Devuelve (contenido_nuevo | None, nota). Nunca lanza."""
+        try:
+            import project_lane as PL
+            if os.environ.get("SOVNODE_OJOS", "1") == "0" or os.environ.get("SOVNODE_OJOS_WEB", "0") != "1" or getattr(sys, "frozen", False):
+                return None, ""
+            _nube = bool(getattr(self, "cloud_backend_enabled", False)) and str(getattr(self, "cloud_provider", "")).lower() == "anthropic"
+            if not (_nube or str(active_model).lower().startswith("claude") or os.environ.get("SOVNODE_OJOS_ANY", "0") == "1"):
+                return None, ""
+            en = effective_lang == "English"
+            vueltas = max(1, min(3, int(os.environ.get("SOVNODE_OJOS_VUELTAS", "2" if "haiku" in str(active_model).lower() else "1"))))
+            rondas_ver = max(0, min(2, int(os.environ.get("SOVNODE_OJOS_VER_RONDAS", "1"))))
+            sys_p = PL.SYSTEM_PARCHE_EN if en else PL.SYSTEM_PARCHE_ES
+            if log_cb:
+                log_cb("[OJOS] pagina web: sacando capturas (escritorio por scroll + movil) y mirandolas contra la lista de calidad")
+            actual, hubo, nota, _corregidos = contenido, False, "", []
+            for v in range(vueltas):
+                fot = self._ojos_fotos(root, rel, actual)
+                if not fot:
+                    if log_cb:
+                        log_cb("[OJOS] no se pudieron sacar capturas utiles; se omite la revision visual")
+                    break
+                imgs, ets, res = fot
+                if log_cb:
+                    log_cb("[OJOS] %d capturas: %s" % (len(imgs), "; ".join(ets)[:260]))
+                pidio, txt = 0, ""
+                while True:
+                    _prompt = PL.prompt_ojos_web(pedido, rel, actual, en, calidad, PL.texto_fotos(ets, res, en), puede_pedir=(pidio < rondas_ver))
+                    self._no_tools_once = True
+                    self._lexical_guard._passthrough = True
+                    try:
+                        txt, _e, _d = self._call_llm_raw(_prompt, target_model=active_model, lang_override=effective_lang, system_override=sys_p,
+                                                         num_predict_override=int(os.environ.get("SOVNODE_EDIT_PARCHES_MAXTOK", "16000")),
+                                                         log_cb=log_cb, perf_label="OjosWeb", images=list(imgs))
+                    finally:
+                        self._no_tools_once = False
+                        self._lexical_guard._passthrough = False
+                    txt = str(txt)
+                    if txt.lstrip().startswith("[ERROR"):
+                        break
+                    pedidas = PL.ojos_pide_ver(txt) if (pidio < rondas_ver and not PL.parsear_parches(txt)) else []
+                    if not pedidas:
+                        break
+                    pidio += 1
+                    if log_cb:
+                        log_cb("[OJOS] el modelo pidio ver mas: %s" % json.dumps(pedidas, ensure_ascii=False)[:200])
+                    f2 = self._ojos_fotos(root, rel, actual, pedidas)
+                    if f2:
+                        imgs, ets = imgs + f2[0], ets + f2[1]
+                    else:
+                        pidio = rondas_ver   # no se pudo: se le pide el veredicto sin mas vistas
+                if txt.lstrip().startswith("[ERROR"):
+                    break
+                _lista = PL.ojos_lista(txt)
+                if _lista and log_cb:
+                    log_cb("[OJOS] lista vista en las capturas: %s" % _lista[:300])
+                if PL.ojos_dice_ok(txt):
+                    if log_cb:
+                        log_cb("[OJOS] el modelo miro las capturas y no encontro defectos visuales claros")
+                    nota = (("Revision visual: corregí %s y al volver a mirar la página ya no vi defectos claros." % "; ".join(_corregidos)) if hubo and not en else
+                            ("Visual check: I fixed %s and when I looked again I saw no clear defects." % "; ".join(_corregidos)) if hubo else
+                            ("Revision visual: miré la página en %d capturas (escritorio y móvil) y no vi defectos claros." % len(imgs)) if not en else
+                            ("Visual check: I looked at the page in %d screenshots (desktop and mobile) and saw no clear defects." % len(imgs)))
+                    break
+                ps = PL.parsear_parches(txt)
+                if not ps:
+                    break
+                nuevo, fallos = PL.aplicar_parches(actual, ps)
+                if fallos or nuevo == actual:
+                    if log_cb:
+                        log_cb("[OJOS] parches visuales no aplicables (%d fallos); se conserva la version anterior" % len(fallos))
+                    break
+                e, _a = PL.verificar({rel: nuevo}, extra_dir=root)
+                e = list(e)
+                if not e:
+                    _r = self._revisar_ejecucion(root, rel, PL.inyectar_libs(nuevo), log_cb)
+                    if _r:
+                        e = e + list(_r)
+                ok, why = PL.aceptar_edicion(rel, actual, nuevo, e)
+                if not ok:
+                    if log_cb:
+                        log_cb("[OJOS] la correccion visual no paso la revision (%s); se conserva la version anterior" % why[:160])
+                    break
+                defectos = PL.ojos_defectos(txt)
+                actual, hubo = nuevo, True
+                _corregidos.append(defectos or ("detalles visuales" if not en else "visual details"))
+                nota = (("Revision visual: vi %s y apliqué parches; " % "; ".join(_corregidos)) + ("no volví a mirar el resultado, así que no está verificado." if v == vueltas - 1 else "")) if not en else \
+                       (("Visual check: I saw %s and applied patches; " % "; ".join(_corregidos)) + ("I did not look at the result again, so it is not verified." if v == vueltas - 1 else ""))
+                if log_cb:
+                    log_cb("[OJOS] corregido tras mirar las capturas: %s" % (defectos or "detalles visuales"))
+            return (actual if hubo else None), nota
+        except Exception as e:
+            with contextlib.suppress(Exception):
+                if log_cb:
+                    log_cb("[OJOS] error interno (web), se omite: %r" % (e,))
+            return None, ""
+
+    def _edit_lane(self, user_input: str, effective_lang: str, active_model: str, log_cb, turn_id, rel: str, root: str) -> Optional[str]:
+        """Carril de EDICION/REDISENO de 1 llamada: archivo unico existente (.html/.py) + pedido -> archivo completo nuevo,
+        revisado por Python (misma revision que el carril de proyecto, y que conserve lo que ya habia). Devuelve texto con un
+        write_file, o None (camino normal). Hace copia de seguridad en .sovnode_backups/. SOVNODE_EDIT_LANE=0 lo apaga. Nunca lanza."""
+        try:
+            import project_lane as PL
+            en = effective_lang == "English"
+            ruta = self.tools.sandbox.validate_path(rel)
+            antes = open(str(ruta), encoding="utf-8", errors="replace").read()
+            _antes_original = antes   # la copia de seguridad guarda el archivo tal cual estaba (con el kit)
+            _con_kit = rel.lower().endswith((".html", ".htm")) and "SNKIT v1" in antes
+            if _con_kit:   # el modelo ve SOLO su pagina: el kit, iconos, fuentes y metadatos se vuelven a poner al guardar
+                antes = PL.quitar_kit(antes)
+                PL.traza("edicion: kit quitado antes de mostrar la pagina (%d -> %d car.)" % (len(_antes_original), len(antes)))
+                if log_cb:
+                    log_cb("[EDICION] la pagina usa el kit: el modelo ve %d car. en vez de %d (el kit se vuelve a poner al guardar)" % (len(antes), len(_antes_original)))
+            if len(antes) > 60000 or not antes.strip():
+                PL.traza("edicion: archivo vacio o demasiado grande (%d)" % len(antes)); return None
+            system = PL.SYSTEM_EDIT_EN if en else PL.SYSTEM_EDIT_ES
+            system += PL.pista_3d_html(user_input, rel)
+            _arte = PL.arte_en_linea(user_input, effective_lang, kit=_con_kit)
+            if _arte and os.environ.get("SOVNODE_ART_INLINE", "1") != "0":
+                system += _arte
+            if _con_kit:   # sin la guia del kit el modelo no sabe que puede cambiar tema, letra, variantes y piezas con atributos
+                with contextlib.suppress(Exception):
+                    system += PL.diseno_web(user_input, en, kit=True, forzar=True)
+            _cap = int(os.environ.get("SOVNODE_PROJECT_MAXTOK", "16000"))
+            if rel.lower().endswith((".html", ".htm")) or len(antes) > 20000:   # reescribir un archivo grande necesita mas de 16000 tokens
+                _cap = max(_cap, int(os.environ.get("SOVNODE_PROJECT_MAXTOK_WEB", "48000")))
+
+            def _llamar(pr):
+                self._no_tools_once = True
+                self._lexical_guard._passthrough = True
+                try:
+                    r, _e, _d = self._call_llm_raw(pr, target_model=active_model, lang_override=effective_lang,
+                                                   system_override=system, num_predict_override=_cap,
+                                                   log_cb=log_cb, perf_label="EditLane")
+                finally:
+                    self._no_tools_once = False
+                    self._lexical_guard._passthrough = False
+                _hilo_ult["v"] = (pr, str(r)); _hilo_ult["sys"] = system
+                return str(r)
+
+            pedido = str(user_input)
+            _rt_fn = getattr(self, "_revisar_ejecucion", None)
+            _hilo_ult = {}
+            _hecho = False
+            _n_parches = 0
+            _es_html = rel.lower().endswith((".html", ".htm"))
+            if (os.environ.get("SOVNODE_EDIT_PARCHES", "1") != "0"
+                    and len(antes) > int(os.environ.get("SOVNODE_EDIT_PARCHES_MIN", "6000"))):
+                _base_sys = PL.SYSTEM_EDIT_EN if en else PL.SYSTEM_EDIT_ES
+                _sys_p = (PL.SYSTEM_PARCHE_EN if en else PL.SYSTEM_PARCHE_ES) + (system[len(_base_sys):] if system.startswith(_base_sys) else "")
+                _cap_p = int(os.environ.get("SOVNODE_EDIT_PARCHES_MAXTOK", "16000"))
+
+                def _llamar_p(pr):
+                    self._no_tools_once = True
+                    self._lexical_guard._passthrough = True
+                    try:
+                        r, _e, _d = self._call_llm_raw(pr, target_model=active_model, lang_override=effective_lang,
+                                                       system_override=_sys_p, num_predict_override=_cap_p,
+                                                       log_cb=log_cb, perf_label="EditPatch")
+                    finally:
+                        self._no_tools_once = False
+                        self._lexical_guard._passthrough = False
+                    _hilo_ult["v"] = (pr, str(r)); _hilo_ult["sys"] = _sys_p
+                    return str(r)
+
+                def _revisar(contenido):
+                    e, a = PL.verificar({rel: contenido}, extra_dir=root)
+                    if _es_html:
+                        e = list(e) + PL.revisar_3d_html(user_input, contenido)
+                        if not e and _rt_fn is not None:
+                            _r = _rt_fn(root, rel, contenido, log_cb)
+                            if _r:
+                                e = list(e) + list(_r)
+                                if log_cb:
+                                    log_cb("[EDICION] la pagina da error al ejecutarse: %s" % "; ".join(_r)[:200])
+                    return e, a
+
+                txt = _llamar_p(PL.prompt_edicion(pedido, rel, antes))
+                llamadas = 1
+                _ps = [] if txt.lstrip().startswith("[ERROR") else PL.parsear_parches(txt)
+                PL.traza("parches: %d bloque(s) en %d caracteres" % (len(_ps), len(txt)))
+                if _ps:
+                    nuevo, _fallos = PL.aplicar_parches(antes, _ps)
+                    _n_parches = len(_ps) - len(_fallos)
+                    if _fallos:
+                        PL.traza("parches: %d no coinciden; se piden de nuevo solo esos" % len(_fallos))
+                        if log_cb:
+                            log_cb("[EDICION] %d bloque(s) no coincidieron con el archivo; 1 llamada corta para repetir solo esos" % len(_fallos))
+                        _t2 = _llamar_p(PL.prompt_reparar_parches(PL.prompt_edicion(pedido, rel, nuevo), _fallos))
+                        llamadas += 1
+                        _ps2 = PL.parsear_parches(_t2)
+                        if _ps2:
+                            nuevo, _fallos = PL.aplicar_parches(nuevo, _ps2)
+                            _n_parches += len(_ps2) - len(_fallos)
+                    if not _fallos and nuevo != antes:
+                        if rel.endswith(".py"):
+                            _d, _ = PL.arreglar_ursina({rel: nuevo}); nuevo = _d[rel]
+                        errores, avisos = _revisar(nuevo)
+                        ok, why = PL.aceptar_edicion(rel, antes, nuevo, errores)
+                        if not ok and errores and os.environ.get("SOVNODE_PROJECT_FIX", "1") != "0":
+                            if log_cb:
+                                log_cb("[EDICION] la version con parches no paso la revision (%s); 1 llamada corta de correccion" % why[:200])
+                            _t3 = _llamar_p(PL.prompt_corregir_con_parches(PL.prompt_edicion(pedido, rel, nuevo), errores))
+                            llamadas += 1
+                            _ps3 = PL.parsear_parches(_t3)
+                            if _ps3:
+                                _n3, _f3 = PL.aplicar_parches(nuevo, _ps3)
+                                if not _f3:
+                                    _e3, _a3 = _revisar(_n3)
+                                    _ok3, _why3 = PL.aceptar_edicion(rel, antes, _n3, _e3)
+                                    if _ok3:
+                                        nuevo, errores, avisos, ok, why = _n3, _e3, _a3, True, _why3
+                                        _n_parches += len(_ps3)
+                        plan = PL.plan_de_parches(txt)
+                        try:
+                            self.tools.sandbox.resumen_actual = (plan or "")[:240]
+                        except Exception:
+                            pass
+                        _hecho = True
+                        PL.traza("parches: aplicados %d, %s" % (_n_parches, "ok" if ok else why))
+                    else:
+                        PL.traza("parches: no se pudieron aplicar todos (%s); se usa el modo archivo completo" % (_fallos[:1] or ["sin cambios"]))
+                if not _hecho and log_cb:
+                    log_cb("[EDICION] el modo parches no funciono; se usa el modo archivo completo")
+            if not _hecho:
+                txt = _llamar(PL.prompt_edicion(pedido, rel, antes))
+                PL.traza("edicion: respuesta %d caracteres" % len(txt))
+                if txt.lstrip().startswith("[ERROR"):
+                    return None
+                plan, arch = PL.parsear(txt)
+                try:
+                    self.tools.sandbox.resumen_actual = (plan or "")[:240]
+                except Exception:
+                    pass
+
+                def _unico(a):
+                    if rel in a:
+                        return a[rel]
+                    if len(a) == 1:
+                        return list(a.values())[0]
+                    return None
+                nuevo = _unico(arch)
+                if nuevo is None:
+                    PL.traza("edicion: el modelo no devolvio el archivo %s" % rel); return None
+                if rel.endswith(".py"):
+                    _d, _ = PL.arreglar_ursina({rel: nuevo}); nuevo = _d[rel]
+                errores, avisos = PL.verificar({rel: nuevo}, extra_dir=root)
+                if rel.lower().endswith((".html", ".htm")):
+                    errores = list(errores) + PL.revisar_3d_html(user_input, nuevo)
+                _rt1 = None
+                if _rt_fn is not None and rel.lower().endswith((".html", ".htm")) and not errores:
+                    _rt1 = _rt_fn(root, rel, nuevo, log_cb)
+                    if _rt1:
+                        errores = list(errores) + list(_rt1)
+                        if log_cb:
+                            log_cb("[EDICION] la pagina da error al ejecutarse: %s" % "; ".join(_rt1)[:200])
+                ok, why = PL.aceptar_edicion(rel, antes, nuevo, errores)
+                llamadas = 1
+                if not ok and os.environ.get("SOVNODE_PROJECT_FIX", "1") != "0":
+                    PL.traza("edicion: rechazada (%s); 1 llamada de correccion" % why)
+                    if log_cb:
+                        log_cb("[EDICION] la 1a version no paso la revision (%s); 1 llamada de correccion" % why[:200])
+                    prob = errores or [why]
+                    txt2 = _llamar(PL.prompt_correccion(PL.prompt_edicion(pedido, rel, antes), txt, prob))
+                    llamadas = 2
+                    if not txt2.lstrip().startswith("[ERROR"):
+                        _p2, arch2 = PL.parsear(txt2)
+                        n2 = _unico(arch2)
+                        if n2 is not None:
+                            if rel.endswith(".py"):
+                                _d2, _ = PL.arreglar_ursina({rel: n2}); n2 = _d2[rel]
+                            e2, av2 = PL.verificar({rel: n2}, extra_dir=root)
+                            if rel.lower().endswith((".html", ".htm")):
+                                e2 = list(e2) + PL.revisar_3d_html(user_input, n2)
+                                if _rt_fn is not None and not e2:
+                                    _rt2 = _rt_fn(root, rel, n2, log_cb)
+                                    if _rt2:
+                                        e2 = list(e2) + list(_rt2)
+                            ok2, why2 = PL.aceptar_edicion(rel, antes, n2, e2)
+                            if ok2:
+                                nuevo, errores, avisos, txt, ok, plan = n2, e2, av2, txt2, True, (plan or _p2)
+                                why = why2
+            if not ok and errores and all(str(e).startswith("error al EJECUTAR") for e in errores) and _rt_fn is not None:
+                # solo falla al ejecutar: si el archivo ORIGINAL ya fallaba igual, la edicion no lo empeora y se acepta;
+                # si el original corria limpio, se rechaza (se queda el original, que funciona)
+                _rt0 = _rt_fn(root, rel, antes, log_cb)
+                if _rt0:
+                    ok, why = PL.aceptar_edicion(rel, antes, nuevo, [])
+                    PL.traza("edicion: el original tambien fallaba al ejecutar; se acepta la nueva (%s)" % why)
+                    if log_cb:
+                        log_cb("[EDICION] el archivo original ya daba error al ejecutarse; la edicion no lo empeora")
+            PL.traza("edicion: %s (%s), %d llamada(s)" % ("ACEPTADA" if ok else "RECHAZADA", why, llamadas))
+            if not ok:
+                if log_cb:
+                    log_cb("[EDICION] no quedo una version valida (%s); se conserva el archivo original" % why[:200])
+                return None
+            _nota_ojos = ""
+            if _es_html and getattr(self, "_ojos", None) is not None and os.environ.get("SOVNODE_OJOS", "1") != "0" and (PL.es_pedido_3d(user_input) or "three" in nuevo.lower() or "<canvas" in nuevo.lower()):
+                _hl = _hilo_ult.get("v") if llamadas == 1 else None
+                _cale = PL.extraer_calidad(txt)
+                if _cale and log_cb:
+                    log_cb("[CALIDAD] lista que debe cumplir: %s" % _cale[:400])
+                _nv, _nota_ojos = getattr(self, "_ojos", None)(root, rel, nuevo, pedido, effective_lang, active_model, log_cb,
+                                                               hilo=_hl, system_prev=_hilo_ult.get("sys"), calidad=_cale)
+                if _nv:
+                    nuevo = _nv
+            self._ultimo_archivo_lane = rel
+            try:
+                import time as _tm
+                bd = os.path.join(root, ".sovnode_backups")
+                os.makedirs(bd, exist_ok=True)
+                with open(os.path.join(bd, "%s.%s.bak" % (os.path.basename(rel), _tm.strftime("%Y%m%d_%H%M%S"))), "w", encoding="utf-8") as fh:
+                    fh.write(_antes_original)
+            except Exception:
+                pass
+            self._claude_extra_tool_calls = []
+            if log_cb:
+                if _hecho:
+                    log_cb("[EDICION] %s editado con %d parche(s) en %d llamada(s); copia de seguridad en .sovnode_backups/" % (rel, _n_parches, llamadas))
+                else:
+                    log_cb("[EDICION] %s reescrito en %d llamada(s); copia de seguridad en .sovnode_backups/" % (rel, llamadas))
+            pre = plan or ("Voy a mejorar el archivo completo." if not en else "I'll improve the whole file.")
+            cierre = PL.limpiar_cierre(PL.cierre_de_parches(txt) if _hecho else PL.parsear_cierre(txt))
+            if cierre:
+                pre += "\n\n" + cierre
+            if _nota_ojos:
+                pre += "\n\n" + _nota_ojos
+            if avisos:
+                pre += "\n" + "; ".join(avisos)
+            if rel.lower().endswith((".html", ".htm")):
+                nuevo = PL.inyectar_s3d(nuevo)
+                nuevo = PL.inyectar_libs(nuevo)   # vuelve a poner el kit (si se quito para editar) y rehace iconos, fuentes y metadatos
+                with contextlib.suppress(Exception):
+                    nuevo = PL.incrustar_particulas(nuevo, os.path.dirname(os.path.join(root, rel)))
+                with contextlib.suppress(Exception):   # revision conservadora (en ediciones no se quitan las etiquetas "(ejemplo)")
+                    nuevo, _rc, _ra = PL.revisar_pagina(nuevo, edicion=True)
+                    if log_cb:
+                        for _x in _rc:
+                            log_cb("[REVISION PAGINA] %s: corregido: %s" % (rel, _x))
+                        for _x in _ra:
+                            log_cb("[REVISION PAGINA] %s: aviso: %s" % (rel, _x))
+            call = {"tool": "write_file", "parameters": {"path": rel, "content": nuevo if nuevo.endswith("\n") else nuevo + "\n"}}
+            return pre + "\n\n```json\n" + json.dumps(call, ensure_ascii=False) + "\n```"
+        except Exception as e:
+            if log_cb:
+                with contextlib.suppress(Exception):
+                    log_cb("[EDICION] error interno, camino normal: %r" % (e,))
+            return None
+
+    def _local_typographer(self, user_input: str, effective_lang: str, active_model: str, log_cb=None) -> Optional[str]:
+        """Carril "tipografo" del perfil local (ver local_edit.py): devuelve un texto que contiene una llamada
+        edit_file ya verificada, o None para seguir por el camino normal. Nunca lanza."""
+        try:
+            self._typo_closing = None
+            if not self._local_profile_active() or os.environ.get("SOVNODE_LOCAL_TYPO", "1").strip() == "0":
+                return None
+            import local_edit as LE
+            if not self._workspace_tools_are_enabled():
+                return None
+            _is_edit = LE.is_edit_request(user_input)
+            _is_confirm = LE.is_confirmation(user_input) and bool(getattr(self, "_local_last_request", None))
+            _is_analysis = LE.is_analysis_request(user_input)
+            _strict_mention = False
+            # «no, rojo no, mejor verde oscuro» justo despues de una edicion del tipografo: corrige lo anterior
+            # (`_local_last_request` se borra tras aplicar una edicion; `_local_prev_request` conserva el ultimo pedido)
+            _followup = bool(getattr(self, "_local_last_target", None) and getattr(self, "_local_prev_request", None)
+                             and self._is_followup_correction(user_input))
+            if _followup:
+                _is_edit, _is_analysis = True, False
+            if not (_is_edit or _is_confirm or _is_analysis):
+                _is_analysis = _strict_mention = True      # sin verbo: solo cuenta si nombra el archivo ("mario.py", "mario py")
+            root = str(self.tools.sandbox.root_dir)
+            files: List[str] = []
+            for dp, dn, fn in os.walk(root):
+                dn[:] = [d for d in dn if not d.startswith(".") and d not in ("__pycache__", "node_modules", "venv", ".venv")]
+                for f in fn:
+                    files.append(os.path.relpath(os.path.join(dp, f), root).replace("\\", "/"))
+                if len(files) > 600:
+                    break
+            target = LE.find_target_file(user_input, files, strict=_strict_mention)
+            if not target and _followup and getattr(self, "_local_last_target", None) in files:
+                target = self._local_last_target
+            # MEDIDO (21 nov): el tipografo tarda 4-11 s y el bucle general de herramientas 40-180 s; pero el tipografo
+            # solo arrancaba si el pedido NOMBRABA el archivo. Con UN solo archivo de codigo en la carpeta (el caso tipico:
+            # un juego) un pedido de edicion sin nombre apunta a ese archivo.
+            if (not target and _is_edit and not _is_confirm and not _strict_mention
+                    and len((user_input or "").split()) >= 3         # «arreglalo» a secas no dice QUE: se pregunta, no se edita
+                    and os.environ.get("SOVNODE_LOCAL_TYPO_SINGLE", "1") != "0"):
+                _pys = [f for f in files if f.lower().endswith(".py")]
+                _otros = [f for f in files if re.search(r"\.(?:js|jsx|mjs|ts|tsx|html?|css|java|c|cpp|cs|go|rs|lua|php|rb)$", f, re.I)]
+                if len(_pys) == 1 and not _otros:
+                    target = _pys[0]
+            if _strict_mention and not target:
+                return None
+            _last = getattr(self, "_local_last_target", None)
+            if not target and _last and _last in files and (_is_confirm or LE.refers_to_previous(user_input)):
+                target = _last
+            if not target:
+                return None
+            request = user_input
+            if _is_confirm and not _is_edit:
+                request = getattr(self, "_local_last_request", None) or user_input
+            if _followup:
+                _base_req = re.split(r"\s*\(correcci[oó]n del usuario", str(self._local_prev_request))[0]
+                request = "%s (correccion del usuario: %s)" % (_base_req, user_input.strip())
+            src = self._read_workspace_file_full(target)
+            if not src:
+                if log_cb:
+                    log_cb("[TIPOGRAFO] no pude leer %s completo; camino normal" % target)
+                return None
+            items = LE.outline_python(src)
+            if not any(i["kind"] == "def" for i in items) and not (_is_analysis and not _is_edit):
+                if log_cb:
+                    log_cb("[TIPOGRAFO] %s no tiene funciones o no es Python valido; camino normal" % target)
+                return None
+            self._local_last_target = target
+            en = effective_lang == "English"
+            if _is_analysis and not _is_edit and not _is_confirm:
+                return self._local_reader(user_input, target, src, items, effective_lang, active_model, log_cb)
+            self._local_last_request = request
+            self._local_prev_request = request
+            user_input = request
+            if log_cb:
+                log_cb("[TIPOGRAFO] archivo: %s (%d lineas, %d funciones)" % (target, src.count("\n") + 1, sum(1 for i in items if i["kind"] == "def")))
+            # EMPAQUETADOR: Python elige los trozos (sin modelo). El selector LLM solo queda como ultimo recurso.
+            _m_edit = self._role_model("editor", active_model)
+            items = items + LE.loop_chunks(src)          # tambien el codigo suelto del bucle principal
+            if LE.is_add_request(user_input) and not LE.names_mentioned(user_input, items, 1):
+                names = []                                   # "agrega funciones...": codigo NUEVO, va al carril Anadidor
+            else:
+                names = self._rank_chunks_smart(user_input, src, items)
+            if log_cb:
+                log_cb("[EMPAQUETADOR] trozos elegidos por Python: %s" % (", ".join(names) if names else "ninguno"))
+            if not names and LE.is_add_request(user_input):
+                return self._local_adder(user_input, request, target, src, items, effective_lang, _m_edit, log_cb)
+            if not names:
+                _m_sel = self._role_model("selector", active_model)
+                p1 = "Pedido: %s\n\nFunciones de %s:\n%s\n\nNombres a modificar (maximo 2):" % (
+                    user_input.strip(), target, LE.outline_text(items)[:2500])
+                r1, _e1, _d1 = self._call_llm_raw(p1, target_model=_m_sel, lang_override=effective_lang,
+                                                  system_override=("Eres un asistente que ubica codigo. Responde SOLO con los nombres "
+                                                                   "de las funciones a modificar, separados por comas. Nada mas."),
+                                                  num_predict_override=40, log_cb=log_cb, perf_label="Tipografo-1")
+                if str(r1).lstrip().startswith("[ERROR"):
+                    return None
+                names = LE.names_mentioned(str(r1), items, 2) or LE.fallback_names(user_input, items, 2)
+            if not names:
+                if log_cb:
+                    log_cb("[TIPOGRAFO] no se encontraron trozos relevantes; aviso al usuario (sin ruta normal)")
+                return self._typo_gave_up(target, "no encontré qué parte del archivo cambiar", en)
+            region, used = LE.region_text(src, items, names, max_chars=2500)
+            if not used:
+                return None
+            sys2 = ("Eres un tipografo de codigo. No saludes ni expliques nada. Responde UNICAMENTE con uno o mas bloques "
+                    "con este formato exacto:\n<<<BUSCAR>>>\n(pocas lineas EXACTAS copiadas del codigo actual)\n"
+                    "<<<REEMPLAZAR>>>\n(esas mismas lineas ya modificadas, con la misma sangria)\n<<<FIN>>>\n"
+                    "Cambia lo minimo necesario para cumplir el pedido. Despues del ultimo bloque escribe UNA linea: "
+                    "MOTIVO: (una frase en español, con palabras simples, que explique el cambio).")
+            p2 = "Pedido: %s\n\nCodigo actual:\n%s\n\nBloques:" % (user_input.strip(), region)
+            r2, _e2, _d2 = self._call_llm_raw(p2, target_model=_m_edit, lang_override=effective_lang,
+                                              system_override=sys2, num_predict_override=700,
+                                              log_cb=log_cb, perf_label="Tipografo-2")
+            if str(r2).lstrip().startswith("[ERROR"):
+                return None
+            edits = LE.build_edits(src, LE.parse_blocks(str(r2)))
+            if not edits:
+                _why = LE.why_edits_failed(src, str(r2))
+                try:
+                    os.makedirs("logs", exist_ok=True)
+                    with open(os.path.join("logs", "tipografo_ultimo_fallo.txt"), "w", encoding="utf-8") as _fh:
+                        _fh.write("Pedido: %s\nArchivo: %s\nTrozos: %s\nMotivo: %s\n\n--- Respuesta cruda del modelo ---\n%s\n"
+                                  % (user_input, target, ", ".join(used), _why, str(r2)))
+                except Exception:
+                    pass
+                if log_cb:
+                    log_cb("[TIPOGRAFO] no se pudo aplicar: %s (respuesta guardada en logs/tipografo_ultimo_fallo.txt)" % _why)
+                return self._typo_gave_up(target, _why, en, used)
+            if log_cb:
+                log_cb("[TIPOGRAFO] %d reemplazo(s) exacto(s) verificados en: %s" % (len(edits), ", ".join(used)))
+            pre = (
+                "I'll read `%s`, locate %s and replace only those lines." % (target, ", ".join(self._pretty_chunk(u) for u in used))
+                if en else
+                "Voy a leer `%s`, ubicar %s y reemplazar solo esas líneas." % (target, ", ".join(self._pretty_chunk(u) for u in used))
+            )
+            call = {"tool": "edit_file", "parameters": {"path": target, "edits": edits}}
+            try:
+                _mm = re.search(r"MOTIVO:\s*(.+)", str(r2))
+                _motivo = (_mm.group(1).strip().strip("`*")[:240] if _mm else "")
+                _det = []
+                for _e in edits:
+                    _ln = src[: src.find(_e["old_str"])].count("\n") + 1
+                    _det.append("línea %d" % _ln)
+                _loc = ", ".join(self._pretty_chunk(u) for u in used)
+                if en:
+                    self._typo_closing = (
+                        "**What happened**\nYou asked: \"%s\". I read `%s` and located %s.\n\n**Fix**\nI replaced %d fragment(s) (%s). %s\n\n"
+                        "**To check it**\nRun the program and look for what you asked; if it is not right, tell me and I'll adjust it."
+                        % (_cita_pedido(request), target, _loc, len(edits), ", ".join(_det), _motivo))
+                else:
+                    self._typo_closing = (
+                        "**Qué pasó**\nPediste: «%s». Leí `%s` y ubiqué %s.\n\n**Arreglo**\nReemplacé %d fragmento(s) (%s). %s\n\n"
+                        "**Para comprobarlo**\nEjecuta el programa y mira lo que pediste; si no queda bien, dime y lo ajusto."
+                        % (_cita_pedido(request), target, _loc, len(edits), ", ".join(_det), _motivo))
+            except Exception:
+                self._typo_closing = None
+            return pre + "\n\n```json\n" + json.dumps(call, ensure_ascii=False) + "\n```"
+        except Exception as e:
+            if log_cb:
+                with contextlib.suppress(Exception):
+                    log_cb("[TIPOGRAFO] error interno, camino normal: %r" % (e,))
+            return None
+
+    @staticmethod
+    def _pretty_chunk(name: str) -> str:
+        m = re.match(r"(bucle|constantes)\[L(\d+)-L(\d+)\]$", name or "")
+        if m:
+            kind = "el bucle principal" if m.group(1) == "bucle" else "las constantes"
+            return "%s (líneas %s-%s)" % (kind, m.group(2), m.group(3))
+        return "`%s`" % name
+
+    def _rank_chunks_smart(self, request: str, src: str, items) -> List[str]:
+        """Igual que `_rank_chunks_smart_base` + una regla: un pedido sobre el FONDO ("color de fondo", "background") debe
+        incluir el trozo que pinta el fondo (en pygame, `screen.fill(...)`), que no suele llevar la palabra "background"
+        y que el puntaje por palabras perdia frente a un parametro `color` (medido el 21 nov con slither.py)."""
+        names = self._rank_chunks_smart_base(request, src, items)
+        try:
+            if re.search(r"\bfondo\b|\bbackground\b", request or "", re.I) and os.environ.get("SOVNODE_LOCAL_BG_RULE", "1") != "0":
+                lines = src.splitlines()
+                fills = [it["name"] for it in items
+                         if it.get("kind") in ("def", "loop") and not any(o.get("parent") == it["name"] for o in items)
+                         and re.search(r"\.fill\(", "\n".join(lines[it["start"] - 1: it["end"]]))]
+                if fills and not any(f in names for f in fills):
+                    names = [fills[0]] + list(names[:1])
+        except Exception:
+            pass
+        return names
+
+    def _rank_chunks_smart_base(self, request: str, src: str, items) -> List[str]:
+        """Trozos del archivo para el pedido: palabras + significado (embeddings) si el modelo real esta disponible;
+        si no, solo palabras. Sin ninguna llamada a un modelo de chat. SOVNODE_LOCAL_EMBED_RANK=0 usa solo palabras."""
+        import local_edit as LE
+        # Pedido vago -> 3 trozos (medido en bench_chunks: vagos 5/8 -> 7/8); concreto -> 2 (3 no mejoraba y cuesta velocidad)
+        _n = 3 if LE.is_vague_request(request) else 2
+        if os.environ.get("SOVNODE_LOCAL_EMBED_RANK", "1").strip() != "0":
+            try:
+                import embeddings as EMB
+                _v, _mode = EMB.get_embedding_with_mode(request)
+                if _mode != "hash_fallback":
+                    if not hasattr(self, "_chunk_emb_cache"):
+                        self._chunk_emb_cache = {}
+                    return LE.rank_chunks_hybrid(request, src, items, EMB.get_embeddings_batch, EMB.get_embedding,
+                                                 self._chunk_emb_cache, limit=_n)
+            except Exception:
+                pass
+        return LE.rank_chunks(request, src, items, _n)
+
+    def _typo_gave_up(self, target: str, why: str, en: bool, used=None) -> str:
+        """Respuesta honesta y rapida cuando el carril no pudo editar (antes caia en la ruta normal: ~25 s y no editaba)."""
+        self._typo_closing = None
+        self._local_last_request = None
+        where = (" (" + ", ".join(self._pretty_chunk(u) for u in used) + ")") if used else ""
+        if en:
+            return ("I could not apply the change to `%s`%s: %s. The file was NOT modified. Try naming the part to change "
+                    "(for example \"change the function that computes the total\") or the function." % (target, where, why))
+        return ("No pude aplicar el cambio en `%s`%s: %s. El archivo NO se modificó. Prueba diciendo qué parte cambiar "
+                "(por ejemplo «cambia la función que calcula el total») o el nombre de la función." % (target, where, why))
+
+    def _local_adder(self, user_input: str, request: str, target: str, src: str, items, effective_lang: str, model: str, log_cb=None) -> Optional[str]:
+        """Carril "anadir funciones": el modelo escribe SOLO el codigo nuevo (con un resumen chico del archivo como contexto);
+        Python lo inserta antes del bloque principal y verifica que el archivo siga compilando."""
+        import local_edit as LE
+        en = effective_lang == "English"
+        ctx = LE.add_context(src, items, target)
+        if log_cb:
+            log_cb("[ANADIDOR] contexto de %d caracteres; el modelo escribe solo el codigo nuevo" % len(ctx))
+        sys_a = ("Eres un programador. No saludes ni expliques. Escribe UNICAMENTE el codigo Python de 1 o 2 funciones NUEVAS "
+                 "(completas, con parametros), que encajen con el archivo y usen sus nombres y constantes reales. No repitas "
+                 "funciones existentes ni escribas el programa completo. Sin bloques markdown. Despues del codigo escribe UNA "
+                 "linea: MOTIVO: (una frase simple en español que diga que hacen).")
+        p_a = "Pedido: %s\n\nArchivo %s:\n%s\n\nCodigo nuevo:" % (user_input.strip(), target, ctx)
+        r, _e, _d = self._call_llm_raw(p_a, target_model=model, lang_override=effective_lang, system_override=sys_a,
+                                       num_predict_override=450, log_cb=log_cb, perf_label="Anadidor")
+        r = str(r)
+        if r.lstrip().startswith("[ERROR"):
+            return None
+        _mm = re.search(r"MOTIVO:\s*(.+)", r)
+        _motivo = (_mm.group(1).strip().strip("`*")[:240] if _mm else "")
+        code = re.split(r"\n?\s*MOTIVO:", r)[0]
+        built = LE.build_add_edit(src, code)
+        if not built:
+            if log_cb:
+                log_cb("[ANADIDOR] el codigo nuevo no se pudo verificar (sintaxis, nombres repetidos o ancla); camino normal")
+            return None
+        edit, new_names, at = built
+        if log_cb:
+            log_cb("[ANADIDOR] %d funcion(es) nueva(s) verificadas: %s (antes de la linea %d)" % (len(new_names), ", ".join(new_names), at))
+        listed = ", ".join("`%s`" % n for n in new_names)
+        pre = (
+            "I'll add %s to `%s` before the main loop." % (listed, target)
+            if en else "Voy a agregar %s a `%s`, antes del bucle principal." % (listed, target)
+        )
+        if en:
+            self._typo_closing = (
+                "**What happened**\nYou asked: \"%s\". I wrote %d new function(s) in `%s`: %s.\n\n**What they do**\n%s\n\n"
+                "**Note**\nThey are defined but the game does not call them yet; tell me where you want them used."
+                % (_cita_pedido(request), len(new_names), target, listed, _motivo or "-"))
+        else:
+            self._typo_closing = (
+                "**Qué pasó**\nPediste: «%s». Escribí %d función(es) nueva(s) en `%s`: %s.\n\n**Qué hacen**\n%s\n\n"
+                "**Ojo**\nQuedan definidas, pero el juego todavía no las llama; dime dónde quieres usarlas y las conecto."
+                % (_cita_pedido(request), len(new_names), target, listed, _motivo or "-"))
+        call = {"tool": "edit_file", "parameters": {"path": target, "edits": [edit]}}
+        return pre + "\n\n```json\n" + json.dumps(call, ensure_ascii=False) + "\n```"
+
+    def _read_workspace_file_full(self, rel_path: str, max_chars: int = 400000) -> Optional[str]:
+        """Archivo COMPLETO del workspace (read_file_safely lo recorta a ~4,8 KB, y un archivo cortado a la mitad ya no
+        es Python valido). Solo para los carriles locales; nunca lanza."""
+        try:
+            p = self.tools.sandbox.validate_path(rel_path)
+            if not p.is_file():
+                return None
+            txt = p.read_text(encoding="utf-8", errors="replace")
+            return txt[:max_chars] if txt else None
+        except Exception:
+            return None
+
+    # --- modelos por tarea (perfil local) -----------------------------------------------------------
+    LOCAL_ROLES = ("selector", "reader", "editor")      # elegir funcion / explicar / escribir el reemplazo
+
+    def set_local_roles(self, roles: Optional[Dict[str, str]]) -> None:
+        """Modelo por tarea. Un papel ausente o vacio usa el modelo local activo (comportamiento de siempre)."""
+        self.local_roles = {k: v.strip() for k, v in (roles or {}).items() if k in self.LOCAL_ROLES and v and v.strip()}
+
+    def _role_model(self, role: str, default: str) -> str:
+        env = os.environ.get("SOVNODE_ROLE_" + role.upper(), "").strip()
+        return env or (getattr(self, "local_roles", None) or {}).get(role) or default
+
+    def _prefetch_model(self, model: str, current: str = "", keep_alive: str = "10m") -> None:
+        """Pide a Ollama que vaya cargando `model` en segundo plano (prompt vacio) mientras otro modelo trabaja.
+        No hace nada si es el mismo modelo o si ya esta cargado. SOVNODE_PREFETCH=0 lo apaga."""
+        if not model or model == current or os.environ.get("SOVNODE_PREFETCH", "1").strip() == "0":
+            return
+        import threading
+
+        def work():
+            try:
+                import requests
+                base = self.OLLAMA_ENDPOINT.rsplit("/api/", 1)[0]
+                try:
+                    loaded = [m.get("name") for m in requests.get(base + "/api/ps", timeout=2).json().get("models", [])]
+                    if model in loaded:
+                        return
+                except Exception:
+                    pass
+                requests.post(self.OLLAMA_ENDPOINT, json={
+                    "model": model, "prompt": "", "stream": False, "keep_alive": keep_alive,
+                    "options": {"num_ctx": self._memory_governor.PINNED_NUM_CTX_GENERAL},
+                }, timeout=120)
+            except Exception:
+                pass
+        threading.Thread(target=work, daemon=True).start()
+
+    def _local_reader(self, user_input: str, target: str, src: str, items, effective_lang: str, active_model: str, log_cb=None) -> Optional[str]:
+        """Carril lector: Python lee el archivo y arma un resumen de su estructura; el modelo hace UNA sola
+        llamada para explicarlo (antes eran 2 pasadas y ~100 s). Devuelve el texto de la respuesta o None."""
+        import local_edit as LE
+        digest = LE.digest_python(src, target, max_chars=2600)
+        names = LE.names_mentioned(user_input, items, 2)
+        extra = ""
+        if names:
+            region, used = LE.region_text(src, items, names, max_chars=3000)
+            if region:
+                extra = "\n\nCodigo de %s:\n%s" % (", ".join(used), region)
+        if log_cb:
+            log_cb("[LECTOR] %s leido por Python (%d caracteres de resumen%s); una sola llamada al modelo" % (
+                target, len(digest), ", con el codigo de " + ", ".join(names) if names else ""))
+        en = effective_lang == "English"
+        sys_r = (
+            "You are a careful code analyst. Answer in English in at most 3 short sentences (about 45 words), no lists, no greeting, no filler, "
+            "never repeat the question, no outside facts (brands, franchises): what the program DOES, its controls, its main parts. Use ONLY what appears below; if something is not "
+            "visible, say so. Never invent code or behavior."
+            if en else
+            "Eres un analista de codigo cuidadoso. Responde en español en maximo 3 frases cortas (unas 45 palabras), SIN listas, sin saludo, sin relleno, "
+            "sin repetir la pregunta y sin datos externos (marcas, franquicias): que hace el programa, sus controles y sus partes principales. Usa SOLO lo que aparece abajo; "
+            "si algo no se ve, dilo. Nunca inventes codigo ni comportamientos."
+        )
+        prompt = "%s\n\nResumen de la estructura:\n%s%s\n\nRespuesta:" % (user_input.strip(), digest, extra)
+        r, _e, _d = self._call_llm_raw(prompt, target_model=self._role_model("reader", active_model), lang_override=effective_lang,
+                                       system_override=sys_r, num_predict_override=130,
+                                       log_cb=log_cb, perf_label="Lector")
+        r = str(r).strip()
+        if not r or r.startswith("[ERROR"):
+            return None
+        if r[-1] not in ".!?)»\"" and max(r.rfind(". "), r.rfind(".\n")) > len(r) // 2:
+            r = r[: max(r.rfind(". "), r.rfind(".\n")) + 1]      # cortado por el tope de tokens: dejar la ultima frase completa
+        return r
+
+    def set_local_model(self, model_name: Optional[str]) -> bool:
+        """Elige el modelo LOCAL (Ollama) para chat y codigo: arquitectura de UN solo modelo.
+        Devuelve True si cambio algo. Apagar con SOVNODE_LOCAL_MODEL_SELECT=0."""
+        name = (model_name or "").strip()
+        if not name or os.getenv("SOVNODE_LOCAL_MODEL_SELECT", "1").strip() == "0":
+            return False
+        try:
+            from model_profile import profile_for_local
+            self.local_profile = profile_for_local(name)
+        except Exception:
+            self.local_profile = None
+        self.model = name
+        self.general_model = name
+        self.coder_model = name
+        return True
+
+    def get_local_profile(self):
+        return getattr(self, "local_profile", None)
 
     def set_cloud_backend(
         self,
@@ -15394,6 +20237,23 @@ class Orchestrator:
                     else self._dynamic_write_budget_tokens(existing_file_content)
                 )
                 base = max(base, _dynamic_budget)
+            if for_edit_file:
+                # El tope NO es un gasto: solo se factura lo que el modelo genera. Un tope bajo en una
+                # pasada de edicion corta el edit_file a medias (medido: 2159 tok -> cortado -> rescate
+                # que reenvia todo el prompt = se paga dos veces). Piso alto solo para ediciones.
+                base = max(base, self.EDIT_PASS_MIN_CEILING_TOKENS)
+            # 22 nov (log real, Haiku 5.5, 'primera persona' sobre tycoon.py): reescribir el archivo con una
+            # vista nueva necesita MAS tokens que el archivo actual; el techo de 4096 cortaba el write_file a
+            # la mitad (max_tokens) y NO se guardaba nada ($0.0025 perdidos). Piso para reescrituras: 12000,
+            # solo con modelos baratos (salida <= $5/MTok => peor caso ~$0.006); Opus/Sonnet conservan el techo.
+            if not for_edit_file and os.environ.get("SOVNODE_REWRITE_FLOOR", "1") != "0":   # 22 nov: tambien SIN archivo leido (diag_opus: P2 pidio 4096 con write_file directo)
+                try:
+                    _pr = self._cloud_pricing_table().get(getattr(self, "cloud_model_id", ""), (0, 99))[1]
+                except Exception:
+                    _pr = 99
+                # 22 nov (diag_opus.py): con Opus el pensamiento oculto se comio ~3900 de los 4096 tokens y el
+                # write_file llego cortado (solo el 'path'). Opus tambien necesita el piso, mas bajo por su precio.
+                base = max(base, 12000 if _pr <= 5 else 10000)
             return base
         return MemoryGovernor.codegen_num_predict()
 
@@ -15904,7 +20764,7 @@ class Orchestrator:
                         f"(~{_fresh_soft_char_budget} caracteres) o menos -- ese es "
                         "el alcance que pidió el nivel de Presupuesto de Sonnet que "
                         "eligió el usuario, para que el resultado coincida con lo "
-                        f"que de verdad pidió. Técnicamente tenés hasta "
+                        f"que de verdad pidió. Técnicamente tienes hasta "
                         f"~{_fresh_hard_ceiling} tokens (~{_fresh_char_budget} "
                         "caracteres) de margen duro antes de cortarte, pero acercarte "
                         "a ese límite significa que agregaste más de lo pedido -- "
@@ -15915,7 +20775,7 @@ class Orchestrator:
                         "loop de eventos, una entidad en pantalla) -- te quedan "
                         f"~{_fresh_extra_budget} tokens para todo lo demás. Si esto "
                         "incluye bots, enemigos, o cualquier entidad con IA que se "
-                        f"mueva, usá COMO MÁXIMO {_fresh_entity_cap} de ellas, cada "
+                        f"mueva, usa COMO MÁXIMO {_fresh_entity_cap} de ellas, cada "
                         "una con la lógica de movimiento más simple posible. NO "
                         "agregues menús, sonido, puntaje/HUD en pantalla, múltiples "
                         "estados de juego, ni comentarios largos. Si dudás si algo "
@@ -15943,6 +20803,7 @@ class Orchestrator:
                 )
                 if _fresh_content and not _fresh_content.lstrip().startswith("[ERROR"):
                     _fresh_content = self._strip_continuation_fence(_fresh_content).strip()
+                    _fresh_content = self._desenvolver_contenido_rescate(_fresh_content)
                     _MIN_FRESH_WRITE_CHARS = 40
                     _fresh_is_stub = (
                         self._looks_like_partial_stub(_fresh_content)
@@ -16003,12 +20864,58 @@ class Orchestrator:
         new_tool_call["parameters"]["content"] = content + continuation
         return new_tool_call
 
+    @staticmethod
+    def _desenvolver_contenido_rescate(texto: str) -> str:
+        """El rescate a veces devuelve 'explicacion + ```json {"tool":"write_file","parameters":{"content":...}}```' o
+        el archivo dentro de un bloque ```html. Sacar SOLO el contenido real del archivo (si no, se guardaba todo ese texto)."""
+        t = texto or ""
+        try:
+            m = re.search(r"```(?:json)?\s*(\{.*\})\s*```", t, re.S) or re.search(r"(\{\s*\"tool\".*\})", t, re.S)
+            if m:
+                d = json.loads(m.group(1))
+                c = ((d.get("parameters") or {}).get("content")) if isinstance(d, dict) else None
+                if isinstance(c, str) and c.strip():
+                    return c
+        except Exception:
+            pass
+        try:
+            bl = re.findall(r"```[a-zA-Z]*\n(.*?)```", t, re.S)
+            if bl and t.lstrip().startswith(("Voy ", "Creo ", "I will", "I'll", "Here")):
+                return max(bl, key=len).strip("\n")
+        except Exception:
+            pass
+        return t
+
+    @staticmethod
+    def _tool_call_size_stats(tool_call: Any) -> Dict[str, Any]:
+        """Tamaños (solo números) de una llamada edit_file/write_file, para medir cuánto escribe el modelo por cambio."""
+        try:
+            params = (tool_call or {}).get("parameters", {}) or {}
+            edits = params.get("edits")
+            if isinstance(edits, list) and edits:
+                pairs = [e for e in edits if isinstance(e, dict)]
+                return {
+                    "edit_pairs": len(pairs),
+                    "old_str_chars": sum(len(str(e.get("old_str", ""))) for e in pairs),
+                    "new_str_chars": sum(len(str(e.get("new_str", ""))) for e in pairs),
+                }
+            out: Dict[str, Any] = {}
+            if params.get("old_str") or params.get("new_str"):
+                out.update(edit_pairs=1, old_str_chars=len(str(params.get("old_str", "") or "")),
+                           new_str_chars=len(str(params.get("new_str", "") or "")))
+            if params.get("content"):
+                out["content_chars"] = len(str(params.get("content")))
+            return out
+        except Exception:
+            return {}
+
     def _log_edit_file_ceiling_diag(
         self,
         tool_call: Optional[Dict[str, Any]],
         turn_id: str,
         *,
         inloop: bool = False,
+        raw_text: str = "",
     ) -> None:
         """
         BLINDAJE (2026-09-18, patch_orchestrator75 -- pedido explícito del
@@ -16067,6 +20974,11 @@ class Orchestrator:
                 old_str_chars=_old_chars,
                 new_str_chars=_new_chars,
                 pair_count=_pair_count,
+                # Añadido: el JSON cortado casi nunca parsea, así que arriba sale 0/0/0. Estos tres sí se miden
+                # sobre el TEXTO CRUDO del modelo (cuántos caracteres escribió y cuántos pares old_str/new_str empezó).
+                raw_chars=len(raw_text or ""),
+                raw_old_str_marks=(raw_text or "").count('"old_str"'),
+                raw_new_str_marks=(raw_text or "").count('"new_str"'),
             )
 
     def _rescue_truncated_edit_file_locally(
@@ -16271,7 +21183,10 @@ class Orchestrator:
         cost = (
             (input_tokens / 1_000_000.0) * price_in
             + (cache_creation_tokens / 1_000_000.0) * price_in * self.CLOUD_CACHE_WRITE_MULTIPLIER
-            + (cache_read_tokens / 1_000_000.0) * price_in * self.CLOUD_CACHE_READ_MULTIPLIER
+            + (cache_read_tokens / 1_000_000.0) * price_in * (
+                0.05 if "claude" in str(self.cloud_model_id) and "-5-5" in str(self.cloud_model_id)
+                else self.CLOUD_CACHE_READ_MULTIPLIER
+            )
             + (output_tokens / 1_000_000.0) * price_out
         )
         total_in_tokens = input_tokens + cache_read_tokens + cache_creation_tokens
@@ -16349,6 +21264,16 @@ class Orchestrator:
                         f"{output_tokens} out tok \u2014 ${cost:.4f} "
                         f"(total sesi\u00f3n: ${total_cost:.4f})"
                     )
+            # Diagnostico de cache de Gemini (solo log, no cambia costos): la cache implicita de Gemini 4 /
+            # 3.x exige >= 4096 tokens de entrada y que la nueva pasada agregue >= 2050 tokens (doc de Google).
+            if (_provider_label == "Gemini API" and not cache_read_tokens and total_in_tokens > 0
+                    and not str(getattr(self, "cloud_model_id", "")).startswith("gemini-2.5")):
+                with contextlib.suppress(Exception):
+                    if total_in_tokens < 4096:
+                        _why = ("[CACHE] sin cache: entrada %d < 4096 tokens (minimo de la cache implicita de Gemini)" % total_in_tokens)
+                    else:
+                        _why = ("[CACHE] sin cache pese a %d tokens: la cache implicita solo aplica si esta pasada agrega >= 2050 tokens nuevos sobre la anterior" % total_in_tokens)
+                    log_cb(_why)
 
     def _cloud_headers(self) -> Dict[str, str]:
         return {
@@ -16356,6 +21281,235 @@ class Orchestrator:
             "anthropic-version": self.CLOUD_API_VERSION,
             "content-type": "application/json",
         }
+
+    def _claude_apply_thinking_policy(self, body: Dict[str, Any]) -> None:
+        """MEDIDO (2026-11-14): claude-sonnet-5-5 piensa por defecto aunque no se pida
+        (bloques `thinking`, output_tokens_details.thinking_tokens) y ese pensamiento se
+        factura como salida. Se desactiva salvo SOVNODE_CLAUDE_THINKING=on."""
+        # BUG (visto en la app real, 27 nov): la sesion empezo con Opus 5.5, que rechazo thinking "disabled" y activo el modo
+        # adaptive; al cambiar a Haiku esa marca SE QUEDO pegada y Haiku penso (6249 tokens ocultos de 8705 facturados en una
+        # sola llamada, 37 s). Lo aprendido sobre el rechazo vale para UN modelo: si cambia, se reinicia.
+        _mid_now = str(getattr(self, "cloud_model_id", "") or "")
+        if getattr(self, "_claude_thinking_flags_model", None) not in (None, _mid_now):
+            self._claude_adaptive_effort = False
+            self._claude_adaptive_effort_failed = False
+            self._claude_thinking_param_rejected = False
+        self._claude_thinking_flags_model = _mid_now
+        if os.environ.get("SOVNODE_CLAUDE_THINKING", "off").strip().lower() in ("on", "adaptive", "1", "true"):
+            return
+        # 22 nov 2026, MEDIDO con claude-opus-5-5 (turno de $0.51 sin ningun cambio aplicado): Opus 5.5 rechaza
+        # thinking "disabled" (HTTP 400: usar thinking.type=adaptive y output_config.effort); sin el parametro piensa
+        # por defecto y el pensamiento se comio los 4096-6144 tokens de salida de cada llamada, cortando el edit_file.
+        # Tras ese rechazo se manda adaptive con esfuerzo bajo (SOVNODE_CLAUDE_EFFORT, por defecto "low").
+        if getattr(self, "_claude_adaptive_effort", False) and not getattr(self, "_claude_adaptive_effort_failed", False):
+            body["thinking"] = {"type": "adaptive"}
+            body["output_config"] = {"effort": os.environ.get("SOVNODE_CLAUDE_EFFORT", "low").strip() or "low"}
+            return
+        if getattr(self, "_claude_thinking_param_rejected", False):
+            return
+        # EXPERIMENTO (copia, 27 nov): SOVNODE_CLAUDE_THINKING_BUDGET=N (>=1024) pide pensamiento con presupuesto de N tokens.
+        # Se factura como salida. Si la API lo rechaza (HTTP 400), el manejador de arriba lo quita y sigue sin pensar.
+        try:
+            _tb = int(os.environ.get("SOVNODE_CLAUDE_THINKING_BUDGET", "0") or 0)
+        except ValueError:
+            _tb = 0
+        if _tb >= 1024:
+            body["thinking"] = {"type": "enabled", "budget_tokens": _tb}
+            if int(body.get("max_tokens") or 0) < _tb + 2048:
+                body["max_tokens"] = _tb + 2048
+            body.pop("temperature", None)
+            return
+        # Segun la guia oficial de migracion (platform.claude.com/docs/en/models/sonnet-5/
+        # migration-guide): en Sonnet 5.5 "disabled" devuelve 400; el nivel minimo es
+        # "between_tools" (no piensa antes de responder). Sonnet 5 si acepta "disabled".
+        _mid = str(getattr(self, "cloud_model_id", "") or "").lower()
+        # Haiku 5.5 rechaza "between_tools" (medido 18 nov 2026: HTTP 400 "not supported for
+        # this model", y cada sesion perdia una llamada de ida y vuelta). Solo Sonnet 5.5 lo usa;
+        # el resto prueba "disabled" (si tambien se rechaza, el reintento sin el parametro sigue igual).
+        body["thinking"] = {"type": "between_tools"} if ("5-5" in _mid and "sonnet" in _mid) else {"type": "disabled"}
+
+    def _claude_handle_thinking_400(self, body: Dict[str, Any], msg: str, log_cb=None) -> bool:
+        """Tras un HTTP 400 que habla de thinking/effort, ajusta `body` y devuelve True si conviene reintentar.
+        1) Si el modelo pide thinking.type=adaptive + output_config.effort: se activa ese modo (esfuerzo bajo).
+        2) Si ya se probo eso (o el rechazo es otro): se dejan de mandar ambos parametros."""
+        m = (msg or "").lower()
+        if "thinking" not in m and "effort" not in m:
+            return False
+        if log_cb:
+            with contextlib.suppress(Exception):
+                log_cb(f"[Claude] parametro thinking rechazado por la API: {(msg or '')[:200]}")
+        if ("adaptive" in m and "effort" in m and not getattr(self, "_claude_adaptive_effort", False)
+                and not getattr(self, "_claude_adaptive_effort_failed", False)):
+            self._claude_adaptive_effort = True
+            self._claude_apply_thinking_policy(body)
+            return True
+        if getattr(self, "_claude_adaptive_effort", False):
+            self._claude_adaptive_effort_failed = True
+        self._claude_thinking_param_rejected = True
+        body.pop("thinking", None)
+        body.pop("output_config", None)
+        return True
+
+    def _claude_file_write_floor(self, body: Dict[str, Any]) -> None:
+        """Si la llamada puede escribir un archivo (write_file/edit_file en las herramientas) y no es una pasada
+        chica de decision (>= 2048), el max_tokens no baja del piso. MEDIDO 22 nov (diag_opus.py, 2 corridas): la
+        llamada ToolCall-P2 pedia 4096 por un camino que no pasa por _effective_codegen_num_predict, y el write_file
+        llegaba cortado ($0.11 perdidos). Solo se factura lo generado: el piso no sube el gasto de las llamadas que
+        terminan antes. SOVNODE_REWRITE_FLOOR=0 lo desactiva."""
+        if os.environ.get("SOVNODE_REWRITE_FLOOR", "1") == "0":
+            return
+        try:
+            names = {t.get("name") for t in (body.get("tools") or []) if isinstance(t, dict)}
+            cur = int(body.get("max_tokens") or 0)
+            if not (names & {"write_file", "edit_file"}) or cur < 2048:
+                return
+            _po = self._cloud_pricing_table().get(getattr(self, "cloud_model_id", ""), (0, 99))[1]
+            floor = 12000 if _po <= 5 else 10000
+            if cur < floor:
+                body["max_tokens"] = floor
+        except Exception:
+            pass
+
+    def _turn_cap_usd(self) -> float:
+        """Tope duro efectivo por turno. Con modelos CAROS (salida >= $15/MTok, p. ej. Opus 5.5) baja a $0.25 salvo que
+        el usuario fije SOVNODE_TURN_COST_CAP_USD: un intento fallido con Opus costaba ~$0.31 (medido 22 nov)."""
+        cap = float(self.TURN_COST_CAP_USD)
+        if os.environ.get("SOVNODE_TURN_COST_CAP_USD"):
+            return cap
+        try:
+            _po = self._cloud_pricing_table().get(getattr(self, "cloud_model_id", ""), (0, 0))[1]
+        except Exception:
+            _po = 0
+        return min(cap, 0.25) if _po >= 15 else cap
+
+    def _turn_hard_cap_hit(self):
+        """(True, gastado) si el turno en curso ya gasto el tope duro de costo (SOVNODE_TURN_COST_CAP_USD, 0.30 por
+        defecto). Se consulta ANTES de cada llamada de pago, incluidas las de rescate, que antes se saltaban el tope
+        (MEDIDO 22 nov: un turno con Opus 5.5 llego a $0.51). SOVNODE_TURN_COST_HARD=0 lo desactiva."""
+        if os.environ.get("SOVNODE_TURN_COST_HARD", "1") == "0":
+            return False, 0.0
+        base = getattr(self, "_turn_cost_start_value", None)
+        if base is None:
+            return False, 0.0
+        try:
+            spent = float(self.cloud_usage_totals.get("cost_usd", 0.0) or 0.0) - float(base)
+        except Exception:
+            return False, 0.0
+        return spent >= self._turn_cap_usd(), spent
+
+    @staticmethod
+    def _claude_request_forensics(body: Dict[str, Any], prompt: str, system: str) -> Dict[str, Any]:
+        """Resumen medible de LO QUE SE ENVIA a Claude (para diagnosticar costos)."""
+        try:
+            _tools = body.get("tools") or []
+            return {
+                "req_body_keys": sorted(body.keys()),
+                "req_has_thinking_param": "thinking" in body,
+                "req_max_tokens": body.get("max_tokens"),
+                "req_tools": [t.get("name") for t in _tools if isinstance(t, dict)],
+                "req_tools_schema_chars": len(json.dumps(_tools, ensure_ascii=False, default=str)),
+                "req_system_chars": len(system or ""),
+                "req_prompt_chars": len(prompt or ""),
+                "req_prompt_est_tok": int(len(prompt or "") / 3.3),
+                "req_stop_sequences": body.get("stop_sequences"),
+                "req_thinking_param": body.get("thinking"),
+                "req_prompt_tail": (prompt or "")[-1500:],
+            }
+        except Exception as _e:
+            return {"req_forensics_error": str(_e)}
+
+    @staticmethod
+    def _claude_blocks_forensics(blocks: Any) -> Dict[str, Any]:
+        """Desglose por bloque de la respuesta: tipo, tamaño, y para tool_use nombre + tamaño de cada campo."""
+        out_blocks: List[Dict[str, Any]] = []
+        counts: Dict[str, int] = {}
+        try:
+            for _b in blocks or []:
+                if not isinstance(_b, dict):
+                    continue
+                _t = str(_b.get("type"))
+                counts[_t] = counts.get(_t, 0) + 1
+                _d: Dict[str, Any] = {"type": _t}
+                if _t == "text":
+                    _d["chars"] = len(_b.get("text") or "")
+                elif _t in ("thinking", "redacted_thinking"):
+                    _d["chars"] = len(_b.get("thinking") or _b.get("data") or "")
+                    _d["signature_chars"] = len(_b.get("signature") or "")
+                elif _t == "tool_use":
+                    _inp = _b.get("input") or {}
+                    _d["name"] = _b.get("name")
+                    _d["input_chars"] = len(json.dumps(_inp, ensure_ascii=False, default=str))
+                    if isinstance(_inp, dict):
+                        _d["fields"] = {k: len(json.dumps(v, ensure_ascii=False, default=str)) for k, v in _inp.items()}
+                        _eds = _inp.get("edits")
+                        if isinstance(_eds, list):
+                            _d["edit_pairs"] = len(_eds)
+                            _d["old_chars"] = sum(len(str((e or {}).get("old_str", ""))) for e in _eds if isinstance(e, dict))
+                            _d["new_chars"] = sum(len(str((e or {}).get("new_str", ""))) for e in _eds if isinstance(e, dict))
+                else:
+                    _d["chars"] = len(json.dumps(_b, ensure_ascii=False, default=str))
+                _d["est_tok"] = int((_d.get("chars") or _d.get("input_chars") or 0) / 3.3)
+                out_blocks.append(_d)
+        except Exception as _e:
+            return {"blocks_forensics_error": str(_e)}
+        return {"resp_block_counts": counts, "resp_blocks": out_blocks,
+                "resp_est_tok_visible": sum(b.get("est_tok", 0) for b in out_blocks)}
+
+    CLAUDE_MAX_TOKENS_HARD_LIMIT: int = 16000
+    CLAUDE_CACHE_MIN_PROMPT_CHARS: int = 6000
+
+    def _scaled_max_tokens(self, num_predict, prompt) -> int:
+        """Tope de salida que se ajusta al prompt: nunca menor que el pedido, y sube con el tamano del
+        contexto (hasta un limite duro). El tope NO es un gasto: solo se factura lo generado."""
+        base = int(num_predict) if num_predict else 2048
+        est_prompt_tokens = len(prompt or "") // 3
+        return max(base, min(self.CLAUDE_MAX_TOKENS_HARD_LIMIT, int(est_prompt_tokens * 0.3)))
+
+    def _claude_user_content(self, prompt, images):
+        """Contenido del mensaje de usuario CON cache del historial: si el prompt de esta pasada empieza con el
+        de una pasada anterior, ese tramo se marca como cache (se lee a 0.1x) y el final tambien (para la siguiente)."""
+        text = prompt or ""
+        recent = getattr(self, "_claude_recent_prompts", None)
+        if recent is None:
+            recent = []
+            self._claude_recent_prompts = recent
+        blocks = []
+        if images:
+            blocks = [
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": _b}}
+                for _b in images
+            ]
+        if len(text) < self.CLAUDE_CACHE_MIN_PROMPT_CHARS:
+            return (blocks + [{"type": "text", "text": text}]) if images else text
+        prefix = ""
+        for prev in sorted(recent, key=len, reverse=True):
+            if len(prev) >= 3000 and len(prev) < len(text) and text.startswith(prev):
+                prefix = prev
+                break
+        recent.append(text)
+        del recent[:-4]
+        if prefix:
+            # Solo UN cache_control en el mensaje (la API admite 4 en total y sistema + 2 herramientas ya usan 3);
+            # la API busca hacia atras el limite de bloque cacheado por la pasada anterior.
+            blocks.append({"type": "text", "text": prefix})
+            blocks.append({"type": "text", "text": text[len(prefix):], "cache_control": {"type": "ephemeral"}})
+        else:
+            blocks.append({"type": "text", "text": text, "cache_control": {"type": "ephemeral"}})
+        return blocks
+
+    def _claude_messages_con_hilo(self, prompt: str, images):
+        """Mensajes de la llamada. Normal: 1 mensaje de usuario. Si `self._hilo_previo` = [(pedido_anterior, respuesta_anterior)]
+        (lo pone `_ojos` justo antes de llamar), antepone esos turnos: el modelo ve lo que acaba de escribir y el prefijo igual
+        al de la llamada anterior se lee de la cache (0.1x). Un solo uso: se borra aqui."""
+        hp = getattr(self, "_hilo_previo", None)
+        self._hilo_previo = None
+        msgs = []
+        if hp:
+            for _u, _a in hp:
+                msgs.append({"role": "user", "content": self._claude_user_content(_u, None)})
+                msgs.append({"role": "assistant", "content": str(_a)})
+        msgs.append({"role": "user", "content": self._claude_user_content(prompt, images)})
+        return msgs
 
     def _call_claude_api_raw(
         self,
@@ -16387,29 +21541,25 @@ class Orchestrator:
         formato documentado en platform.claude.com/docs/en/build-
         with-claude/vision.
         """
+        self._claude_extra_tool_calls = []
+        _hit, _gast = self._turn_hard_cap_hit()
+        if _hit:
+            if log_cb:
+                with contextlib.suppress(Exception):
+                    log_cb(f"[ALARMA] Tope duro de costo del turno alcanzado (${_gast:.3f} >= ${self._turn_cap_usd():.2f}): no se hace otra llamada.")
+            return (
+                f"[ERROR] Se alcanzó el tope de costo del turno (${_gast:.2f}). Detuve el turno para no gastar más; "
+                "no se aplicó ningún cambio pendiente. Puedes pedirlo de nuevo en pasos más chicos o con un modelo más barato.",
+                0,
+                "error",
+            )
         body: Dict[str, Any] = {
             "model": self.cloud_model_id,
-            "max_tokens": int(num_predict) if num_predict else 2048,
+            "max_tokens": self._scaled_max_tokens(num_predict, prompt),
             "system": [
-                {"type": "text", "text": system, "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": _tutear(system), "cache_control": {"type": "ephemeral"}},
             ],
-            "messages": [{
-                "role": "user",
-                "content": (
-                    [
-                        {
-                            "type": "image",
-                            "source": {
-                                "type": "base64",
-                                "media_type": "image/png",
-                                "data": _img_b64,
-                            },
-                        }
-                        for _img_b64 in images
-                    ] + [{"type": "text", "text": prompt}]
-                    if images else prompt
-                ),
-            }],
+            "messages": self._claude_messages_con_hilo(prompt, images),
             "tools": self._cloud_tools_schema_for_prompt(
                 exclude_tools={"write_file"} if suppress_write_file else None
             ),
@@ -16423,6 +21573,10 @@ class Orchestrator:
         }
         if stop:
             body["stop_sequences"] = list(stop)[:4]
+        if not body.get("tools"):
+            body.pop("tools", None)          # la API de Claude no necesita (ni conviene) una lista vacia
+        self._claude_file_write_floor(body)
+        self._claude_apply_thinking_policy(body)
 
         _profile_start = time.perf_counter()
         try:
@@ -16432,6 +21586,15 @@ class Orchestrator:
                 json=body,
                 timeout=180,
             )
+            for _thk_try in range(2):
+                if resp.status_code == 400 and ("thinking" in body or "output_config" in body):
+                    _d0 = ""
+                    with contextlib.suppress(Exception):
+                        _d0 = resp.json().get("error", {}).get("message", "")
+                    if self._claude_handle_thinking_400(body, _d0, log_cb):
+                        resp = requests.post(self.CLOUD_API_BASE, headers=self._cloud_headers(), json=body, timeout=180)
+                        continue
+                break
             if resp.status_code != 200:
                 detail = ""
                 with contextlib.suppress(Exception):
@@ -16454,6 +21617,14 @@ class Orchestrator:
                         + "```json\n" + json.dumps(_synth_call, ensure_ascii=False) + "\n```"
                     )
                     break
+            try:
+                _tus = [b for b in blocks if isinstance(b, dict) and b.get("type") == "tool_use"]
+                if len(_tus) > 1 and (all(b.get("name") in ("read_file", "list_dir") for b in _tus) or all(b.get("name") == "edit_file" for b in _tus)):
+                    self._claude_extra_tool_calls = [
+                        {"tool": b.get("name"), "parameters": b.get("input") or {}} for b in _tus[1:4]
+                    ]
+            except Exception:
+                self._claude_extra_tool_calls = []
             clean_text = self._lexical_guard.sanitize(raw_text)
             usage = data.get("usage", {}) or {}
             in_tok = int(usage.get("input_tokens", 0) or 0)
@@ -16467,6 +21638,34 @@ class Orchestrator:
                 cache_read_tokens=cache_read_tok, cache_creation_tokens=cache_creation_tok,
                 log_cb=log_cb,
             )
+            cloud_call_recorder.record_claude_call(
+                console_cb=log_cb,
+                label=perf_label, model=self.cloud_model_id, in_tok=in_tok, out_tok=out_tok,
+                cache_read_tok=cache_read_tok, cache_creation_tok=cache_creation_tok,
+                stop_reason=stop_reason, max_tokens=body.get("max_tokens"), started=_profile_start,
+                prompt_chars=len(prompt or "") + len(system or ""), text_chars=len(clean_text),
+                streaming=False,
+                blocks=[
+                    [str(_b.get("type")), len(json.dumps(_b, ensure_ascii=False, default=str))]
+                    for _b in blocks if isinstance(_b, dict)
+                ],
+                extra={
+                    **self._claude_request_forensics(body, prompt, system),
+                    **self._claude_blocks_forensics(blocks),
+                    "resp_id": data.get("id"), "resp_model": data.get("model"),
+                    "usage_full": usage,
+                    "http_request_id": resp.headers.get("request-id"),
+                },
+                raw_dump={
+                    "usage": usage, "stop_reason": stop_reason,
+                    "prompt_head": (prompt or "")[:1500], "prompt_tail": (prompt or "")[-3000:],
+                    "blocks": [
+                        {k: (v[:20000] if isinstance(v, str) else v) for k, v in _b.items()}
+                        if isinstance(_b, dict) else str(_b)[:2000]
+                        for _b in blocks
+                    ],
+                },
+            )
             return clean_text, out_tok, done_reason
         except Exception as exc:
             return f"[ERROR] Fallo de conexión con la API de Claude: {exc}", 0, "error"
@@ -16477,6 +21676,58 @@ class Orchestrator:
                 label=perf_label,
                 cloud=True,
             )
+
+    # Version corta de la base fija del prompt en la nube (SOVNODE_LEAN_BASE=1; ENCENDIDA por defecto desde 20 nov 2026 (medida con
+    # regresion.py y bench_errores.py). Misma politica, menos texto: se pagan ~700 tokens menos en CADA llamada.
+    # Si falta cualquiera de los marcadores (el texto cambio), devuelve el texto original sin tocar.
+    _LEAN_BLOCKS = (
+        ("ALCANCE LEGÍTIMO", "EL CÓDIGO EN EL CHAT",
+         "ALCANCE: escribir, leer, modificar y analizar código o texto en el workspace del usuario es SIEMPRE trabajo "
+         "legítimo (juegos de cualquier género, incluidos clones conocidos como Flappy Bird, Tetris o Snake; scripts y "
+         "automatización; herramientas para la infraestructura PROPIA del usuario). NO antepongas avisos de derechos de "
+         "autor, NO digas que no puedes crear o ejecutar archivos y NUNCA respondas 'Lo siento, no puedo asistir con eso'.\n\n"),
+        ("EL CÓDIGO EN EL CHAT", "HERRAMIENTAS DE ARCHIVO",
+         "CÓDIGO: por defecto el código va en el chat, en un bloque ```python```; NO llames a `write_file`/`edit_file` salvo que "
+         "el usuario señale intención de persistir: un verbo explícito ('guárdalo', 'agrégalo a mi workspace'), un archivo "
+         "concreto a crear, un nombre de archivo con extensión, o un seguimiento sobre código ya mostrado. Ante la duda, "
+         "responde en el chat.\n\n"),
+        ("HERRAMIENTAS DE ARCHIVO", "WEB_SEARCH —",
+         "HERRAMIENTAS DE ARCHIVO (con intención de persistir; tienes acceso REAL al workspace): archivo NUEVO -> `write_file` "
+         "con el archivo ENTERO (no lo pegues en el chat). Archivo EXISTENTE -> `edit_file` con un old_str chico y ÚNICO y su "
+         "new_str, o `edits` (lista de pares {old_str, new_str}) en UNA sola llamada si hay varios lugares; `write_file` con el "
+         "archivo completo solo si el cambio es demasiado grande. LEER, MOSTRAR o ANALIZAR -> `read_file` (o `list_dir` si no "
+         "sabes la ruta); nunca inventes el contenido de un archivo.\n\n"),
+    )
+
+    def _lean_cloud_base(self, text: str, lang: str = "Español") -> str:
+        try:
+            if os.environ.get("SOVNODE_LEAN_BASE", "1") != "1":
+                return text
+            if lang == "English" or not (getattr(self, "cloud_backend_enabled", False) and getattr(self, "cloud_api_key", None)):
+                return text
+            out = text
+            for start, end, repl in self._LEAN_BLOCKS:
+                i, j = out.find(start), out.find(end)
+                if i < 0 or j < 0 or j <= i:
+                    return text
+                out = out[:i] + repl + out[j:]
+            return out
+        except Exception:
+            return text
+
+    def _dump_gemini_request(self, body: Dict[str, Any], label: str = "") -> None:
+        """DIAGNOSTICO (solo si SOVNODE_DUMP_REQ_DIR esta definida): guarda el cuerpo de cada peticion a Gemini
+        (sin la clave) para medir cuanto prefijo comparten las llamadas seguidas (cache implicita)."""
+        d = os.environ.get("SOVNODE_DUMP_REQ_DIR", "").strip()
+        if not d:
+            return
+        try:
+            os.makedirs(d, exist_ok=True)
+            n = len([x for x in os.listdir(d) if x.endswith(".json")])
+            with open(os.path.join(d, "%03d_%s.json" % (n, re.sub(r"[^A-Za-z0-9_-]", "_", str(label))[:30])), "w", encoding="utf-8") as f:
+                json.dump(body, f, ensure_ascii=False)
+        except Exception:
+            pass
 
     def _call_gemini_api_raw(
         self,
@@ -16516,9 +21767,16 @@ class Orchestrator:
         if stop:
             generation_config["stopSequences"] = list(stop)[:5]
 
+        # Pasadas cortas: limitar el "pensamiento" (ver gemini_thinking.py): sin esto Gemini
+        # gastaba el tope de 250 tokens pensando y devolvía ~3 tokens visibles.
+        gemini_thinking.apply_budget_limits(
+            generation_config, self.cloud_model_id or self.GEMINI_DEFAULT_MODEL, num_predict,
+            getattr(self, "cloud_output_budget_cents", 1), prompt=prompt,
+        )
+
         body: Dict[str, Any] = {
             "contents": [{"role": "user", "parts": parts}],
-            "systemInstruction": {"parts": [{"text": system}]},
+            "systemInstruction": {"parts": [{"text": _tutear(system)}]},
             "generationConfig": generation_config,
         }
         _tools = self._cloud_tools_schema_for_gemini(
@@ -16526,6 +21784,7 @@ class Orchestrator:
         )
         if _tools:
             body["tools"] = _tools
+            self._dump_gemini_request(body, perf_label)
 
         _model = self.cloud_model_id or self.GEMINI_DEFAULT_MODEL
         _url = f"{self.GEMINI_API_BASE}/{_model}:generateContent"
@@ -16545,11 +21804,29 @@ class Orchestrator:
                 detail = ""
                 with contextlib.suppress(Exception):
                     detail = resp.json().get("error", {}).get("message", "")
-                return (
-                    f"[ERROR] Gemini API devolvió HTTP {resp.status_code}: {detail}",
-                    0,
-                    "error",
-                )
+                if gemini_thinking.should_retry_without_thinking(
+                    resp.status_code, detail, generation_config, _model
+                ):
+                    resp = requests.post(
+                        _url,
+                        headers={
+                            "x-goog-api-key": self.cloud_api_key or "",
+                            "content-type": "application/json",
+                        },
+                        json=body,
+                        timeout=180,
+                    )
+                    detail = ""
+                    if resp.status_code != 200:
+                        with contextlib.suppress(Exception):
+                            detail = resp.json().get("error", {}).get("message", "")
+                if resp.status_code != 200:
+                    return (
+                        f"[ERROR] Gemini API devolvió HTTP {resp.status_code}: {detail}",
+                        0,
+                        "error",
+                    )
+            gemini_thinking.mark_accepted(generation_config, _model)
             data = resp.json()
             candidates = data.get("candidates", []) or []
             if not candidates:
@@ -16605,6 +21882,8 @@ class Orchestrator:
             usage = data.get("usageMetadata", {}) or {}
             in_tok = int(usage.get("promptTokenCount", 0) or 0)
             out_tok = int(usage.get("candidatesTokenCount", 0) or 0)
+            # Los tokens de pensamiento se facturan como salida (verificado en la doc de Google).
+            _billed_out_tok = gemini_thinking.billed_output_tokens(usage)
             cache_read_tok = int(usage.get("cachedContentTokenCount", 0) or 0)
             finish_reason = str(cand.get("finishReason", "") or "")
             # patch_orchestrator98 (2026-09-19) -- ver el BLINDAJE completo
@@ -16629,9 +21908,16 @@ class Orchestrator:
                         )
                     )
             self._account_cloud_usage(
-                in_tok, out_tok,
+                in_tok, _billed_out_tok,
                 cache_read_tokens=cache_read_tok, cache_creation_tokens=0,
                 log_cb=log_cb,
+            )
+            cloud_call_recorder.record_gemini_call(
+                console_cb=log_cb,
+                label=perf_label, model=_model, usage=usage, finish_reason=finish_reason,
+                generation_config=generation_config, started=_profile_start,
+                prompt_chars=len(prompt or "") + len(system or ""), text_chars=len(clean_text),
+                streaming=False, done_reason=done_reason,
             )
             return clean_text, out_tok, done_reason
         except Exception as exc:
@@ -16669,28 +21955,27 @@ class Orchestrator:
 
         `images` -- ver la nota gemela en `_call_claude_api_raw`.
         """
+        self._claude_extra_tool_calls = []
+        _hit, _gast = self._turn_hard_cap_hit()
+        if _hit:
+            if log_cb:
+                with contextlib.suppress(Exception):
+                    log_cb(f"[ALARMA] Tope duro de costo del turno alcanzado (${_gast:.3f} >= ${self._turn_cap_usd():.2f}): no se hace otra llamada.")
+            return (
+                f"[ERROR] Se alcanzó el tope de costo del turno (${_gast:.2f}). Detuve el turno para no gastar más; "
+                "no se aplicó ningún cambio pendiente. Puedes pedirlo de nuevo en pasos más chicos o con un modelo más barato.",
+                0,
+                "error",
+            )
         body: Dict[str, Any] = {
             "model": self.cloud_model_id,
-            "max_tokens": int(num_predict) if num_predict else 2048,
+            "max_tokens": self._scaled_max_tokens(num_predict, prompt),
             "system": [
-                {"type": "text", "text": system, "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": _tutear(system), "cache_control": {"type": "ephemeral"}},
             ],
             "messages": [{
                 "role": "user",
-                "content": (
-                    [
-                        {
-                            "type": "image",
-                            "source": {
-                                "type": "base64",
-                                "media_type": "image/png",
-                                "data": _img_b64,
-                            },
-                        }
-                        for _img_b64 in images
-                    ] + [{"type": "text", "text": prompt}]
-                    if images else prompt
-                ),
+                "content": self._claude_user_content(prompt, images),
             }],
             "tools": self._cloud_tools_schema_for_prompt(
                 exclude_tools={"write_file"} if suppress_write_file else None
@@ -16706,6 +21991,10 @@ class Orchestrator:
         }
         if stop:
             body["stop_sequences"] = list(stop)[:4]
+        if not body.get("tools"):
+            body.pop("tools", None)          # la API de Claude no necesita (ni conviene) una lista vacia
+        self._claude_file_write_floor(body)
+        self._claude_apply_thinking_policy(body)
 
         accumulated = ""
         in_tok = 0
@@ -16714,6 +22003,12 @@ class Orchestrator:
         cache_creation_tok = 0
         stop_reason = ""
         _tool_blocks: Dict[int, Dict[str, Any]] = {}
+        _fx_blocks: Dict[int, Dict[str, Any]] = {}
+        _fx_usage_start: Dict[str, Any] = {}
+        _fx_usage_end: Dict[str, Any] = {}
+        _fx_req_id = None
+        _fx_msg_id = None
+        _fx_first_chunk_s = None
         _profile_start = time.perf_counter()
         try:
             with requests.post(
@@ -16723,6 +22018,20 @@ class Orchestrator:
                 stream=True,
                 timeout=180,
             ) as resp:
+                _fx_req_id = resp.headers.get("request-id")
+                if resp.status_code == 400 and ("thinking" in body or "output_config" in body):
+                    _d0 = ""
+                    with contextlib.suppress(Exception):
+                        _d0 = resp.json().get("error", {}).get("message", "")
+                    if self._claude_handle_thinking_400(body, _d0, log_cb):
+                        _res = self._call_claude_api_raw(
+                            prompt, system=system, num_predict=num_predict, temperature=temperature,
+                            stop=stop, log_cb=log_cb, perf_label=perf_label, images=images,
+                            suppress_write_file=suppress_write_file,
+                        )
+                        if _res[0]:
+                            yield _res[0]
+                        return _res
                 if resp.status_code != 200:
                     detail = ""
                     with contextlib.suppress(Exception):
@@ -16763,17 +22072,33 @@ class Orchestrator:
                     etype = evt.get("type")
                     if etype == "message_start":
                         _start_usage = (evt.get("message", {}) or {}).get("usage", {}) or {}
+                        _fx_usage_start = dict(_start_usage)
+                        _fx_msg_id = (evt.get("message", {}) or {}).get("id")
                         in_tok = int(_start_usage.get("input_tokens", 0) or 0)
                         cache_read_tok = int(_start_usage.get("cache_read_input_tokens", 0) or 0)
                         cache_creation_tok = int(_start_usage.get("cache_creation_input_tokens", 0) or 0)
                     elif etype == "content_block_start":
                         _cb = evt.get("content_block", {}) or {}
+                        _fx_blocks[evt.get("index")] = {
+                            "type": _cb.get("type"), "name": _cb.get("name"), "chars": 0,
+                            "t_start_s": round(time.perf_counter() - _profile_start, 2),
+                        }
                         if _cb.get("type") == "tool_use":
                             _tool_blocks[evt.get("index")] = {
                                 "name": _cb.get("name"), "parts": [],
                             }
                     elif etype == "content_block_delta":
                         delta = evt.get("delta", {}) or {}
+                        _fxb = _fx_blocks.get(evt.get("index"))
+                        if _fxb is not None:
+                            if _fx_first_chunk_s is None:
+                                _fx_first_chunk_s = round(time.perf_counter() - _profile_start, 2)
+                            _fxb["chars"] += sum(
+                                len(v) for k, v in delta.items()
+                                if k not in ("type", "signature") and isinstance(v, str)
+                            )
+                            _fxb["delta_type"] = delta.get("type")
+                            _fxb["t_end_s"] = round(time.perf_counter() - _profile_start, 2)
                         if delta.get("type") == "text_delta":
                             chunk = delta.get("text", "")
                             if chunk:
@@ -16785,6 +22110,7 @@ class Orchestrator:
                                 _tool_blocks[_idx]["parts"].append(delta.get("partial_json") or "")
                     elif etype == "message_delta":
                         usage = evt.get("usage", {}) or {}
+                        _fx_usage_end = dict(usage)
                         if "output_tokens" in usage:
                             out_tok = int(usage.get("output_tokens", 0) or 0)
                         delta_stop = (evt.get("delta", {}) or {}).get("stop_reason")
@@ -16847,7 +22173,48 @@ class Orchestrator:
                     + "```json\n" + json.dumps(_synth_call, ensure_ascii=False) + "\n```"
                 )
             break
+        try:
+            _names = [(_i, _tool_blocks[_i]["name"]) for _i in sorted(_tool_blocks.keys())]
+            if len(_names) > 1 and (all(n in ("read_file", "list_dir") for _, n in _names) or all(n == "edit_file" for _, n in _names)):
+                _ex = []
+                for _i, _n in _names[1:4]:
+                    _pj = None
+                    with contextlib.suppress(Exception):
+                        _pj = json.loads("".join(_tool_blocks[_i]["parts"]) or "{}")
+                    if isinstance(_pj, dict) and _pj:
+                        _ex.append({"tool": _n, "parameters": _pj})
+                self._claude_extra_tool_calls = _ex
+        except Exception:
+            self._claude_extra_tool_calls = []
         clean_text = self._lexical_guard.sanitize(accumulated)
+        cloud_call_recorder.record_claude_call(
+                console_cb=log_cb,
+            label=perf_label, model=self.cloud_model_id, in_tok=in_tok, out_tok=out_tok,
+            cache_read_tok=cache_read_tok, cache_creation_tok=cache_creation_tok,
+            stop_reason=stop_reason, max_tokens=body.get("max_tokens"), started=_profile_start,
+            prompt_chars=len(prompt or "") + len(system or ""), text_chars=len(clean_text),
+            streaming=True,
+            extra={
+                **self._claude_request_forensics(body, prompt, system),
+                "resp_id": _fx_msg_id, "http_request_id": _fx_req_id,
+                "usage_start": _fx_usage_start, "usage_end": _fx_usage_end,
+                "first_chunk_s": _fx_first_chunk_s,
+                "resp_blocks": [
+                    {"index": i, **b, "est_tok": int((b.get("chars") or 0) / 3.3)}
+                    for i, b in sorted(_fx_blocks.items(), key=lambda kv: (kv[0] is None, kv[0] or 0))
+                ],
+                "resp_block_counts": {
+                    str(t): sum(1 for b in _fx_blocks.values() if b.get("type") == t)
+                    for t in {b.get("type") for b in _fx_blocks.values()}
+                },
+            },
+            raw_dump={
+                "usage_start": _fx_usage_start, "usage_end": _fx_usage_end,
+                "stop_reason": stop_reason, "blocks": list(_fx_blocks.values()),
+                "prompt_head": (prompt or "")[:1500], "prompt_tail": (prompt or "")[-3000:],
+                "accumulated_tail": accumulated[-3000:],
+            },
+        )
         self._account_cloud_usage(
             in_tok, out_tok,
             cache_read_tokens=cache_read_tok, cache_creation_tokens=cache_creation_tok,
@@ -16908,9 +22275,14 @@ class Orchestrator:
         if stop:
             generation_config["stopSequences"] = list(stop)[:5]
 
+        gemini_thinking.apply_budget_limits(
+            generation_config, self.cloud_model_id or self.GEMINI_DEFAULT_MODEL, num_predict,
+            getattr(self, "cloud_output_budget_cents", 1), require_verified=True, prompt=prompt,
+        )
+
         body: Dict[str, Any] = {
             "contents": [{"role": "user", "parts": parts}],
-            "systemInstruction": {"parts": [{"text": system}]},
+            "systemInstruction": {"parts": [{"text": _tutear(system)}]},
             "generationConfig": generation_config,
         }
         _tools = self._cloud_tools_schema_for_gemini(
@@ -16918,6 +22290,7 @@ class Orchestrator:
         )
         if _tools:
             body["tools"] = _tools
+            self._dump_gemini_request(body, perf_label)
 
         _model = self.cloud_model_id or self.GEMINI_DEFAULT_MODEL
         _url = f"{self.GEMINI_API_BASE}/{_model}:streamGenerateContent?alt=sse"
@@ -16927,6 +22300,7 @@ class Orchestrator:
         out_tok = 0
         cache_read_tok = 0
         finish_reason = ""
+        _rec_usage: Dict[str, Any] = {}
         _func_call: Optional[Dict[str, Any]] = None
         _profile_start = time.perf_counter()
         try:
@@ -17027,8 +22401,9 @@ class Orchestrator:
                                 _func_call = p.get("functionCall") or {}
                     _usage = evt.get("usageMetadata", {}) or {}
                     if _usage:
+                        _rec_usage = dict(_usage)
                         in_tok = int(_usage.get("promptTokenCount", in_tok) or in_tok)
-                        out_tok = int(_usage.get("candidatesTokenCount", out_tok) or out_tok)
+                        out_tok = gemini_thinking.billed_output_tokens(_usage) or out_tok
                         cache_read_tok = int(
                             _usage.get("cachedContentTokenCount", cache_read_tok)
                             or cache_read_tok
@@ -17061,6 +22436,14 @@ class Orchestrator:
                 + "```json\n" + json.dumps(_synth_call, ensure_ascii=False) + "\n```"
             )
         clean_text = self._lexical_guard.sanitize(accumulated)
+        cloud_call_recorder.record_gemini_call(
+                console_cb=log_cb,
+            label=perf_label, model=(self.cloud_model_id or self.GEMINI_DEFAULT_MODEL),
+            usage=_rec_usage, finish_reason=finish_reason,
+            generation_config=generation_config, started=_profile_start,
+            prompt_chars=len(prompt or "") + len(system or ""), text_chars=len(clean_text),
+            streaming=True,
+        )
         self._account_cloud_usage(
             in_tok, out_tok,
             cache_read_tokens=cache_read_tok, cache_creation_tokens=0,
@@ -17257,7 +22640,9 @@ class Orchestrator:
         payload = {
             "model": model,
             "system": system_override if system_override is not None else self._get_frozen_header(lang, is_coder),
-            "prompt": prompt,
+            "prompt": (_slim_local_prompt(prompt)
+                       if (os.environ.get("SOVNODE_SLIM_LOCAL_PROMPT", "1") != "0" and self._local_profile_active())
+                       else prompt),
             "stream": stream,
             "options": options,
             "keep_alive": keep_alive_override if keep_alive_override is not None else "30m",
@@ -17355,6 +22740,291 @@ class Orchestrator:
         if not payload.get("tool"):
             return ""
         return json.dumps(payload, ensure_ascii=False)
+
+    @staticmethod
+    def _describe_edits_for_closing(params: Dict[str, Any], max_lines: int = 40) -> str:
+        """Diff compacto (bloque ```diff) de las ediciones de edit_file, para el
+        cierre local y para que quede en el historial del chat."""
+        import difflib
+        try:
+            edits = params.get("edits")
+            if isinstance(edits, str):
+                try:
+                    edits = json.loads(edits)
+                except Exception:
+                    edits = None
+            if not isinstance(edits, list) or not edits:
+                if params.get("old_str"):
+                    edits = [{"old_str": params.get("old_str", ""), "new_str": params.get("new_str", "")}]
+                else:
+                    return ""
+            out: List[str] = []
+            for i, e in enumerate(edits):
+                if not isinstance(e, dict):
+                    continue
+                old_l = str(e.get("old_str", "")).splitlines()
+                new_l = str(e.get("new_str", "")).splitlines()
+                if len(edits) > 1 and out:
+                    out.append("")
+                for ln in difflib.ndiff(old_l, new_l):
+                    if ln.startswith(("- ", "+ ")):
+                        out.append(ln[0] + " " + ln[2:])
+            if not out:
+                return ""
+            if len(out) > max_lines:
+                extra = len(out) - max_lines
+                out = out[:max_lines] + [f"... (+{extra})"]
+            return "```diff\n" + "\n".join(out) + "\n```"
+        except Exception:
+            return ""
+
+    _PLAN_SENT_RE = re.compile(
+        r"^(?:plan\s*:|mi cambio\s*:|primero\b|first\b|empiezo\b|comienzo\b|aplico\b|elijo\b)|\bdentro del presupuesto\b|"
+        r"\bediciones? anteriores? (?:fall|no )|\bel archivo no cambi[oó]\b|\bno se aplic[oó]\b|\b(?:edit_file|write_file|read_file|list_dir|old_str|new_str)\b|`edits`|^para el plan\b|^lo (?:corrijo|aplico|hago) ahora\b|\bedito directamente\b|"
+        r"^(?:voy a|vamos a|ahora (?:lo )?(?:aplico|hago|edito)|antes de (?:tocar|editar)|como (?:ya|las lecturas)|"
+        r"i(?:'ll| will| am going to)|let me|now i)\b|"
+        r"\b(?:aplicar[ée]|insertar[ée]|agregar[ée]|añadir[ée]|har[ée]|cambiar[ée]|leer[ée]|revisar[ée]|corregir[ée]|"
+        r"modificar[ée]|implementar[ée]|crear[ée]|pondr[ée]|dejar[ée])\b", re.IGNORECASE)
+
+    _BROAD_REQUEST_RE = re.compile(
+        r"(?<!no )(?<!sin )\b(bastante|mucho|muchas|muchos|a fondo|al m[aá]ximo|completamente|varias|varios|en serio|"
+        r"mej[oó]ral[oa] todo|a lot|much better|significantly|thoroughly|lots of|many improvements)\b", re.IGNORECASE)
+
+    _BROAD_TEXT_ES = (
+        " El usuario pidió una mejora AMPLIA (dijo algo como 'bastante', 'mucho' o 'varias'): NO te limites a UNA sola "
+        "cosa chica. Elegí VOS entre 4 y 6 mejoras concretas y DISTINTAS, notables para quien usa el programa (mecánicas "
+        "nuevas, dificultad o ritmo, puntaje/HUD, efectos visuales, corrección de bugs reales) y aplicalas con la lista "
+        "'edits', UN par old_str/new_str chico POR lugar -- sin abarcar el código del medio ni reescribir el archivo. "
+        "Todo lo que agregues tiene que quedar CONECTADO y usado (una función o variable nueva que nadie llama no sirve "
+        "de nada). Si el usuario nombró áreas concretas (por ejemplo gráficos y jugabilidad), cubrí CADA una con al "
+        "menos un cambio. Si el presupuesto no alcanza para todas, aplicá primero las más importantes y decí cuáles "
+        "dejaste para el próximo mensaje. No digas que probaste el programa."
+    )
+    _BROAD_TEXT_EN = (
+        " The user asked for a BROAD improvement (said something like 'a lot', 'much better', 'several'): do NOT limit "
+        "yourself to ONE small thing. Pick 4 to 6 concrete, DISTINCT improvements that the user will notice (new "
+        "mechanics, difficulty or pacing, score/HUD, visual effects, real bug fixes) and apply them with the 'edits' "
+        "list, ONE small old_str/new_str pair PER place -- never spanning the code in between or rewriting the file. "
+        "Everything you add must end up CONNECTED and used (a new function or variable nobody calls is useless). If the "
+        "budget does not fit all of them, apply the most important ones first and say which were left for the next "
+        "message. Do not claim you ran the program."
+    )
+
+    _IMPROVE_VERB_RE = re.compile(r"\b(?:mej[oó]r\w*|improv\w*)\b", re.IGNORECASE)
+    _AREA_RES = (
+        re.compile(r"\b(?:gr[aá]fic\w*|visual\w*|dise[ñn]o|colou?res?|colores?|sprites?|graphics|visuals?)\b", re.IGNORECASE),
+        re.compile(r"\b(?:gameplay|jugabilidad|mec[aá]nicas?|mechanics)\b", re.IGNORECASE),
+        re.compile(r"\b(?:f[ií]sicas?|physics)\b", re.IGNORECASE),
+        re.compile(r"\b(?:sonidos?|m[uú]sica|audio|sound)\b", re.IGNORECASE),
+        re.compile(r"\b(?:dificultad|niveles?|difficulty|levels?)\b", re.IGNORECASE),
+        re.compile(r"\b(?:enemigos?|bots?|enemies)\b", re.IGNORECASE),
+        re.compile(r"\b(?:men[uú]s?|hud|puntaje|puntuaci[oó]n|score)\b", re.IGNORECASE),
+        re.compile(r"\b(?:controles?|controls?)\b", re.IGNORECASE),
+        # 26 nov (sesion real, 'mejora los graficos y optimizacion para mejor rapidez de fps'): rendimiento es un area mas;
+        # sin esto el pedido contaba 1 sola area y el modelo hacia un retoque minimo.
+        re.compile(r"\b(?:optimiz\w*|rendimiento|performance|fps|rapidez)\b", re.IGNORECASE),
+    )
+
+    @classmethod
+    def _wants_broad_improvement(cls, user_input: str) -> bool:
+        try:
+            txt = user_input or ""
+            _neg = r"\b(?:no|sin|nada|ni)\b[^.!?\n]{0,25}$"
+            m = cls._BROAD_REQUEST_RE.search(txt)
+            if m:
+                # "no cambies mucho", "sin tocar demasiado": la palabra niega la amplitud
+                return not re.search(_neg, txt[:m.start()], re.IGNORECASE)
+            # "mejora los graficos y el gameplay": el verbo "mejorar" + DOS o mas areas nombradas es un pedido amplio
+            v = cls._IMPROVE_VERB_RE.search(txt)
+            if v and not re.search(_neg, txt[:v.start()], re.IGNORECASE):
+                return sum(1 for r in cls._AREA_RES if r.search(txt)) >= 2
+            return False
+        except Exception:
+            return False
+
+    def _drop_plan_sentences(self, text: str) -> str:
+        """El texto que el modelo escribe ANTES de editar habla en futuro ("Voy a...", "insertare..."). Tras una
+        edicion real se quitan esas frases de plan y se deja solo la explicacion; el 'Cambio real' dice lo hecho."""
+        try:
+            out_par = []
+            for par in re.split(r"\n\s*\n", text or ""):
+                p_ = par.strip()
+                if not p_:
+                    continue
+                if re.match(r"^\s*(?:[-*]|\d+[.)])\s", p_) or "```" in p_:
+                    if not re.match(r"^\s*plan\s*:", p_, re.I):
+                        out_par.append(p_)
+                    continue
+                frases = re.split(r"(?<=[.!?])\s+", p_)
+                keep = [f for f in frases if not self._PLAN_SENT_RE.search(f.strip())]
+                if keep:
+                    out_par.append(" ".join(keep))
+            return "\n\n".join(out_par).strip()
+        except Exception:
+            return text
+
+    def _runtime_health_note(self, path: str, lang: str) -> str:
+        """Sesion slither (20 nov 2026): el usuario dijo 'va muy rapido' y el modelo solo bajo la velocidad 3 veces;
+        la causa real era que la serpiente chocaba consigo misma en cada cuadro (reaparecia en bucle). Tras editar un
+        juego pygame se EJECUTA sin ventana (runtime_check.py, ~1 s); si no funciona se devuelve un aviso medido para
+        que el modelo corrija la CAUSA en el mismo turno. Devuelve '' si todo bien, si no es pygame o si no se pudo medir."""
+        try:
+            if os.environ.get("SOVNODE_RUNTIME_CHECK", "1") == "0" or not str(path).lower().endswith(".py"):
+                return ""
+            after = self._read_workspace_file_full(path) or ""
+            if "pygame" not in after or not re.search(r"display\.(?:flip|update)\(", after):
+                return ""
+            root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+            rc = os.path.join(root, "runtime_check.py")
+            if not os.path.exists(rc):
+                return ""
+            import subprocess, tempfile, json as _json, shutil as _sh
+            d = tempfile.mkdtemp(prefix="sov_rt_")
+            try:
+                f = os.path.join(d, "juego_check.py")
+                with open(f, "w", encoding="utf-8") as fh:
+                    fh.write(after)
+                r = subprocess.run([sys.executable, "-I", rc, f, "300"], capture_output=True, text=True, timeout=40, cwd=d)
+                m = _json.loads((r.stdout.strip().splitlines() or ["{}"])[-1])
+            finally:
+                _sh.rmtree(d, ignore_errors=True)
+            if not m.get("ok"):
+                return ""      # no se pudo medir (falta pygame, menu que espera input, etc.): no se opina
+            problemas = []
+            if m.get("reapariciones_jugador", 0) > 1:
+                problemas.append("el jugador muere y reaparece %d veces en %d cuadros (en bucle)" % (m["reapariciones_jugador"], m["frames"]))
+            if m.get("salto_max_px", 0) > 60:
+                problemas.append("la cabeza del jugador salta %.0f px en un solo cuadro (se teletransporta)" % m["salto_max_px"])
+            if m.get("bots_total") and m.get("bots_vivos_al_final", 1) == 0:
+                problemas.append("todos los bots (%d) mueren casi al instante" % m["bots_total"])
+            if not problemas:
+                return ""
+            _arch = ""
+            if len(after) <= 9000:      # el archivo va EN el aviso: si no, el modelo promete "voy a revisar" y no hace nada
+                _arch = "\n\nCurrent file:\n```python\n" + after + "\n```" if lang == "English" else \
+                        "\n\nArchivo actual:\n```python\n" + after + "\n```"
+            if lang == "English":
+                return ("\n\n[AUTOMATIC REVIEWER] I ran the game for 300 frames without a window after your edit and it does NOT "
+                        "behave correctly: " + "; ".join(problemas) + ". This is a logic bug, not a speed setting (typical cause: a "
+                        "collision check that includes the snake's own segments right behind its head, or a respawn loop). Read "
+                        "the logic that produces this symptom and fix the CAUSE with edit_file; do not just change numbers. "
+                        "Reply NOW with the edit_file call only (no text before it)." + _arch)
+            return ("\n\n[REVISOR AUTOMATICO] Ejecute el juego 300 cuadros sin ventana despues de tu edicion y NO se comporta bien: "
+                    + "; ".join(problemas) + ". Es un bug de LOGICA, no un valor de velocidad (causa tipica: un chequeo de colision "
+                    "que incluye los segmentos propios pegados a la cabeza, o un reaparecer en bucle). Lee la logica que produce "
+                    "ese sintoma y corrige la CAUSA con edit_file; no cambies solo numeros. Responde AHORA solo con la llamada "
+                    "a edit_file (sin texto antes)." + _arch)
+        except Exception:
+            return ""
+
+    def _edit_facts(self, tool_name: str, params: Dict[str, Any], narration: str, lang: str) -> str:
+        """Resumen VERIFICADO de lo que cambio de verdad (sale de los parametros reales de la edicion y del
+        archivo ya editado, no del texto del modelo). Va al final de la respuesta: es lo que ve el usuario y lo
+        que queda en el historial (el historial conserva el FINAL de cada turno)."""
+        en = lang == "English"
+        try:
+            path = str(params.get("path", "") or "")
+            after = ""
+            with contextlib.suppress(Exception):
+                after = self._read_workspace_file_full(path) or ""
+            added, removed = [], []
+            _reescrito = False
+            if tool_name == "write_file":
+                added = str(params.get("content", "") or "").splitlines()
+                _snap = getattr(self, "_pre_write_snap", None)
+                if _snap and _snap[0] == path and str(_snap[1]).strip():
+                    # sobrescribe un archivo que ya existia: se compara con la version anterior (no todo es "nuevo")
+                    _old = str(_snap[1]).splitlines()
+                    _sm = difflib.SequenceMatcher(None, _old, added, autojunk=False)
+                    _ad, _rm = [], []
+                    for _tag, _i1, _i2, _j1, _j2 in _sm.get_opcodes():
+                        if _tag in ("replace", "delete"):
+                            _rm += _old[_i1:_i2]
+                        if _tag in ("replace", "insert"):
+                            _ad += added[_j1:_j2]
+                    added, removed, _reescrito = _ad, _rm, True
+            else:
+                d = self._describe_edits_for_closing(params, max_lines=400)
+                for ln in d.splitlines():
+                    if ln.startswith("+ "):
+                        added.append(ln[2:])
+                    elif ln.startswith("- "):
+                        removed.append(ln[2:])
+            if not added and not removed:
+                return ""
+            defs = [m.group(1) for l in added for m in [re.match(r"\s*(?:async\s+)?(?:def|class)\s+(\w+)", l)] if m]
+            _antes = {m.group(1) for l in removed for m in [re.match(r"\s*(?:async\s+)?(?:def|class)\s+(\w+)", l)] if m}
+            # solo funciones NUEVAS de primer nivel (no metodos, no las que solo cambiaron de firma)
+            nuevas_top = [m.group(1) for l in added for m in [re.match(r"(?:async\s+)?def\s+(\w+)", l)] if m and m.group(1) not in _antes]
+            # un modulo-libreria puede definir funciones que se llaman desde fuera: solo avisamos en scripts
+            _es_script = bool(re.search(r"^(?:while\s|if\s+__name__\s*==)", after, re.M))
+            muestra = [l.strip() for l in added if l.strip() and not l.strip().startswith("#")][:4]
+            partes = []
+            if tool_name == "write_file" and not _reescrito:
+                partes.append(("new file, %d lines" if en else "archivo nuevo, %d líneas") % len(added))
+            elif tool_name == "write_file":
+                partes.append(("file rewritten: %d line(s) added, %d removed" if en else "archivo reescrito: %d línea(s) agregada(s), %d quitada(s)") % (len(added), len(removed)))
+            else:
+                partes.append(("%d line(s) added, %d removed" if en else "%d línea(s) agregada(s), %d quitada(s)") % (len(added), len(removed)))
+            _nuevos = [x for x in defs if x not in _antes and not x.startswith("__")]
+            _cambiados = [x for x in defs if x in _antes]
+            if _nuevos:
+                partes.append(("new: " if en else "nuevo: ") + ", ".join("`%s`" % x for x in _nuevos[:5]))
+            if _cambiados:
+                partes.append(("changed: " if en else "modificado: ") + ", ".join("`%s`" % x for x in _cambiados[:5]))
+            txt = ("**Actual change in `%s`:** " if en else "**Cambio real en `%s`:** ") % path + "; ".join(partes) + "."
+            if muestra and not defs and not (tool_name == "write_file" and not _reescrito):
+                txt += ("\nAdded lines, e.g.: " if en else "\nLíneas agregadas, por ejemplo: ") + " · ".join("`%s`" % m[:70] for m in muestra)
+            avisos = []
+            # funcion/clase nueva que no se usa en ningun lado del archivo
+            for x in (nuevas_top if _es_script else []):
+                if after and len(re.findall(r"\b%s\b" % re.escape(x), after)) <= 1:
+                    avisos.append(("`%s` is defined but never used in the file." if en else "`%s` se define pero no se usa en ningún sitio del archivo.") % x)
+            # nombres que el texto del modelo menciona y que no existen en el archivo
+            removed_txt = "\n".join(removed)
+            if after and narration and not getattr(self, "_edit_facts_multi", False):
+                faltan = []
+                _vocab = {"edits", "old_str", "new_str", "path", "content", "edit_file", "write_file", "read_file",
+                          "list_dir", "run_cmd", "start_line", "end_line", "True", "False", "None", "self"}
+                for nm in dict.fromkeys(re.findall(r"`([A-Za-z_]\w{2,})(?:\(\))?`", narration)):
+                    if nm == os.path.splitext(os.path.basename(path))[0] or nm in faltan or nm in _vocab:
+                        continue
+                    if re.search(r"(?:Error|Exception|Warning|Interrupt|Exit)$", nm):
+                        continue      # nombre de excepcion (viene del error que pego la persona): no tiene por que estar en el archivo
+                    if nm in removed_txt:      # lo que se QUITO a proposito tampoco existe ya
+                        continue
+                    if not re.search(r"\b%s\b" % re.escape(nm), after):
+                        faltan.append(nm)
+                if faltan:
+                    # el nombre puede vivir en OTRO archivo del proyecto (pedido sin nombrar archivos): no es mentira
+                    try:
+                        _root = getattr(self.tools.sandbox, "root_dir", None) or os.getcwd()
+                        _otros, _n = "", 0
+                        for _dp, _dn, _fn in os.walk(_root):
+                            _dn[:] = [d for d in _dn if not d.startswith((".", "__"))]
+                            for _f in _fn:
+                                if _f.endswith((".py", ".js", ".ts")) and _n < 60:
+                                    _n += 1
+                                    with contextlib.suppress(Exception):
+                                        _otros += open(os.path.join(_dp, _f), encoding="utf-8", errors="ignore").read(200000)
+                        faltan = [f for f in faltan if not re.search(r"\b%s\b" % re.escape(f), _otros)]
+                    except Exception:
+                        faltan = []
+                if faltan:
+                    avisos.append(("The text above mentions %s, which does not exist in the file: that part was NOT done." if en
+                                   else "El texto de arriba menciona %s, que no existe en el archivo: esa parte NO se hizo.")
+                                  % ", ".join("`%s`" % f for f in faltan[:4]))
+            if avisos:
+                txt += "\n" + "\n".join("⚠ " + a_ for a_ in avisos)
+            return txt
+        except Exception:
+            return ""
+
+    def _closing_or_canned(self, canned, *args, **kwargs):
+        """Devuelve (texto, 0, 'stop') sin llamar al modelo si hay cierre local; si no, _call_llm_raw."""
+        if canned:
+            return canned, 0, "stop"
+        return self._call_llm_raw(*args, **kwargs)
 
     def _call_llm_raw(
         self,
@@ -18079,6 +23749,172 @@ class Orchestrator:
             or SignalTag.FACTUAL_ENUMERATION in decision.tags
         )
 
+    _CACHE_REFERENTIAL_RE = re.compile(
+        r"\b(hazlo|hazla|hazle|ponlo|ponle|mejoralo|mejorala|arreglalo|arreglala|cambialo|quitalo|"
+        r"eso|esto|lo mismo|otra vez|de nuevo|ahora|sigue|continua|continuar|el anterior|la anterior|"
+        r"do it|again|that|continue)\b",
+        re.IGNORECASE,
+    )
+
+    _TERM_PS_RE = re.compile(
+        r"^\s*(?:PS\s+[A-Za-z]:\\[^\n>]*>|[A-Za-z]:\\[^\n>]*>\s*\S|[\w.-]+@[\w.-]+[:~][^\n$#]*[$#]\s)", re.MULTILINE)
+    _TERM_SIGNALS = (
+        re.compile(r"Traceback \(most recent call last\)"),
+        re.compile(r"\b(?:ModuleNotFound|Import|Syntax|Name|Type|Attribute|FileNotFound|Value|Key|Index|Runtime)Error\b"),
+        re.compile(r"^\s*(?:error|warning|note|hint)\s*:", re.IGNORECASE | re.MULTILINE),
+        re.compile(r"^\s*(?:Collecting|Downloading|Installing collected|Successfully installed|Requirement already satisfied)\b", re.MULTILINE),
+        re.compile(r"No such file or directory|is not recognized as|cannot be loaded|Permission denied|command not found", re.IGNORECASE),
+    )
+    # una sola de estas basta: son salida de terminal casi seguro
+    _TERM_STRONG = (
+        re.compile(r"Traceback \(most recent call last\)"),
+        re.compile(r"^\s*npm (?:ERR!|WARN)", re.MULTILINE),
+        re.compile(r"^\s*fatal:", re.MULTILINE),
+        re.compile(r"is not recognized as an internal or external command|command not found", re.IGNORECASE),
+    )
+    _TERM_LINE_START = ("PS ", ">>", "\u00d7", "\u2570", "\u2502", "npm ", "Collecting", "Downloading", "Successfully",
+                        "hint:", "error:", "note:", "warning:", "fatal:", "File \"", "Traceback", "Requirement")
+
+    @classmethod
+    def _is_terminal_paste(cls, text: str) -> bool:
+        """El usuario pego la salida de su terminal SIN una instruccion de editar (prompt PS/cmd/bash, Traceback, pip, npm, git...)."""
+        try:
+            t = str(text or "")
+            if len(t) < 40:
+                return False
+            hits = sum(1 for r in cls._TERM_SIGNALS if r.search(t))
+            if len(cls._TERM_SIGNALS[2].findall(t)) >= 2:
+                hits += 1  # varias lineas error:/hint:/note: (salida tipica de pip)
+            strong = any(r.search(t) for r in cls._TERM_STRONG)
+            has_prompt = bool(cls._TERM_PS_RE.search(t))
+            if has_prompt:
+                looks = hits >= 1 or strong or t.count("\n") >= 2
+            else:
+                looks = hits >= 2 or strong
+            if not looks:
+                return False
+            # si ademas hay una instruccion de editar en el texto que NO es terminal ("arregla este error:"), no es un pegado puro
+            prose = []
+            for ln in t.splitlines():
+                st = ln.strip()
+                if not st or ln[:1] in (" ", "\t") or st.startswith(cls._TERM_LINE_START):
+                    continue
+                if cls._TERM_PS_RE.search(ln) or any(r.search(ln) for r in cls._TERM_SIGNALS) or any(r.search(ln) for r in cls._TERM_STRONG):
+                    continue
+                prose.append(st)
+            prose_txt = " ".join(prose)
+            if len(prose_txt.split()) >= 3:
+                import local_edit as _LE
+                if _LE.is_edit_request(prose_txt):
+                    return False
+            return True
+        except Exception:
+            return False
+
+    @staticmethod
+    def _narration_directive(lang: str) -> str:
+        if lang == "English":
+            return ("\n\nTHINK ALOUD: while you use tools, before EACH tool call write ONE short first-person sentence (max 25 words) "
+                    "saying what you are about to look at or do and why (specific to this task, e.g. which part of the "
+                    "file and the reason). After a result, if you continue, start with one sentence on what you "
+                    "concretely found. No greetings, no filler, no generic phrases.")
+        return ("\n\nPIENSA EN VOZ ALTA: mientras uses herramientas, antes de CADA llamada escribe UNA frase corta (maximo 25 palabras) en primera "
+                "persona que diga que vas a mirar o hacer y por que (concreto a esta tarea: que parte del archivo y la razon). "
+                "Tras un resultado, si sigues, empieza con una frase sobre lo concreto que encontraste. Sin saludos, sin "
+                "relleno, sin frases genericas.")
+
+    @staticmethod
+    def _action_directive(lang: str) -> str:
+        if lang == "English":
+            return ("\n\nACT, DON'T JUST ANALYZE: the user asked you to improve/change something. Read only what you "
+                    "need (at most 2 reads), then CHOOSE 1-3 small, concrete improvements yourself and apply them with "
+                    "edit_file in this same turn. Do not end with only an analysis or a list of suggestions. Afterwards "
+                    "explain what you changed. If the user does NOT name the file, do NOT ask which one: use list_dir and pick "
+                    "the obvious code file (the only one, or the most recent/related to the conversation) and say which you chose.")
+        return ("\n\nACTUA, NO SOLO ANALICES: el usuario te pidio mejorar/cambiar algo. Lee solo lo necesario (maximo 2 "
+                "lecturas), luego ELIGE tu 1-3 mejoras pequenas y concretas y aplicalas con edit_file en este mismo turno. "
+                "No termines solo con un analisis ni con una lista de sugerencias. Al final explica que cambiaste. "
+                "Si el usuario NO nombra el archivo, NO le preguntes cual: usa list_dir y toma el archivo de codigo obvio "
+                "(el unico, o el mas reciente/relacionado con la conversacion) y menciona cual elegiste.")
+
+    @staticmethod
+    def _tool_finding(name: str, params: dict, result: Any, lang: str = "Spanish") -> str:
+        """Resumen REAL (no plantilla fija) de lo que devolvio una herramienta, para el panel en vivo."""
+        try:
+            r = str(result or "").strip()
+            if not r:
+                return ""
+            lines = [l for l in r.splitlines() if l.strip() and not l.strip().startswith("```")]
+            if not lines:
+                return ""
+            path = str((params or {}).get("path") or "")
+            en = (lang == "English")
+            if name == "read_file":
+                return (f"Read ~{len(lines)} lines ({len(r)} chars) from {path or 'the file'}" if en
+                        else f"Leí ~{len(lines)} líneas ({len(r)} caracteres) de {path or 'el archivo'}")
+            if name == "list_dir":
+                return (f"Found {len(lines)} entries in {path or 'the folder'}" if en
+                        else f"Encontré {len(lines)} elementos en {path or 'la carpeta'}")
+            first = lines[0][:140]
+            if name == "run_cmd":
+                more = f" (+{len(lines) - 1} lines)" if (en and len(lines) > 1) else (f" (+{len(lines) - 1} líneas)" if len(lines) > 1 else "")
+                return ("Output: " if en else "Salida: ") + first + more
+            return first
+        except Exception:
+            return ""
+
+    _TERM_ENV_RE = re.compile(
+        r"externally-managed|pip install|No module named|is not recognized as|command not found|npm (?:ERR!|WARN)|^\s*fatal:|"
+        r"Permission denied|Could not find a version|No matching distribution", re.IGNORECASE | re.MULTILINE)
+
+    @classmethod
+    def _terminal_env_only(cls, text: str) -> bool:
+        """Error de ENTORNO (instalar paquetes, comando no encontrado, npm, git): no se arregla editando el codigo."""
+        try:
+            return bool(cls._TERM_ENV_RE.search(str(text or "")))
+        except Exception:
+            return False
+
+    @staticmethod
+    def _terminal_paste_directive(lang: str, env_only: bool = True) -> str:
+        if env_only:
+            if lang == "English":
+                return ("\n\nTERMINAL OUTPUT: the user pasted their terminal output (no instruction). Read it together "
+                        "with the previous conversation, explain in a few simple sentences what happened and give the exact "
+                        "next command in a code block. Do NOT write or edit files; this is an environment problem.")
+            return ("\n\nSALIDA DE TERMINAL: el usuario pego lo que salio en su terminal (sin instruccion). Leela junto con la "
+                    "conversacion anterior, explica en pocas frases simples que paso y da el SIGUIENTE comando exacto en un "
+                    "bloque de codigo. NO escribas ni edites archivos: es un problema de entorno, no de codigo. Responde en espanol.")
+        if lang == "English":
+            return ("\n\nTERMINAL OUTPUT: the user pasted a runtime error from their own code (no instruction). Read the file "
+                    "mentioned (list_dir first if unsure), fix the cause with edit_file, and explain briefly what was wrong.")
+        return ("\n\nSALIDA DE TERMINAL: el usuario pego un error de ejecucion de SU codigo (sin instruccion). Lee el archivo "
+                "mencionado (list_dir primero si no estas seguro), corrige la causa con edit_file y explica en pocas frases "
+                "que fallaba. Responde en espanol.")
+
+    @classmethod
+    def _cache_unsafe_input(cls, user_input: str) -> bool:
+        """La cache semantica solo mira el texto: un pedido de EDICION, vago o que depende del
+        contexto ("hazlo mas divertido") devolvia la respuesta vieja sin tocar el archivo."""
+        try:
+            import local_edit as LE
+            t = str(user_input or "")
+            if LE.is_edit_request(t) or LE.is_vague_request(t):
+                return True
+            # un pedido de CREAR algo (pagina, juego, app, modelo 3D) escribe un archivo: repetirlo nunca debe contestar con la respuesta vieja
+            # "Archivo escrito" sin tocar el modelo ni el disco (29-nov: la nave 3D salio de la cache con $0.0000 y el codigo viejo)
+            try:
+                import project_lane as _PLc
+                _n = _PLc.normalizar(t)
+                if (_PLc._CREAR_RE.search(_n) or _PLc._CREAR_RE.search(t)) and (
+                        _PLc.es_pedido_grande(t, []) or _PLc.es_pedido_3d(t) or _PLc.es_pedido_web(t)):
+                    return True
+            except Exception:
+                pass
+            return bool(cls._CACHE_REFERENTIAL_RE.search(t.lower()))
+        except Exception:
+            return False
+
     @classmethod
     def _semantic_cache_allowed(cls, decision: "RoutingDecision") -> bool:
         """
@@ -18115,7 +23951,7 @@ class Orchestrator:
         herramientas) quedaba grabada en `memory_graph.store_turn` como
         si fuera un turno real — CONTAMINANDO el historial de
         conversación para los turnos siguientes. MEDIDO: un
-        "revisá de nuevo el código" inmediatamente después de un cache
+        "revisa de nuevo el código" inmediatamente después de un cache
         hit de "mejorá pong" terminó escribiendo `flappy_bird.py` en
         vez de `pong.py` — el modelo simplemente seguía la conversación
         (contaminada) que tenía delante. `SignalTag.CODE_COMPLEX` ya lo
@@ -18192,7 +24028,7 @@ class Orchestrator:
         """
         if not self.semantic_cache_enabled:
             return None
-        if decision is not None and not self._semantic_cache_allowed(decision):
+        if decision is not None and (not self._semantic_cache_allowed(decision) or self._cache_unsafe_input(user_input)):
             return None
 
         mode = embedding_mode
@@ -18241,7 +24077,7 @@ class Orchestrator:
         """
         if not self.semantic_cache_enabled:
             return
-        if decision is not None and not self._semantic_cache_allowed(decision):
+        if decision is not None and (not self._semantic_cache_allowed(decision) or self._cache_unsafe_input(user_input)):
             return
         if not response or not response.strip() or response.lstrip().startswith("[ERROR"):
             return
@@ -18368,8 +24204,23 @@ class Orchestrator:
             # para cubrir también filas viejas ya existentes en la DB.
             if "[ERROR" in entry:
                 continue
+            # MEDIDO (2026-11-16, sovnode_memory.db): la respuesta guardada de un turno
+            # empieza con bloques ```toolresult-...``` (1064 car.) y el mensaje util va al
+            # FINAL; el corte a 800 conservaba solo el principio, asi que el turno siguiente
+            # ("aplicalo") no veia las opciones propuestas. Se reemplazan esos bloques por
+            # una etiqueta corta y, si aun excede el tope, se conserva el FINAL.
+            if "```toolresult-" in entry:
+                entry = re.sub(
+                    r"```toolresult-([\w\-]+)\n.*?```",
+                    lambda m: "[herramienta %s: %s]" % (
+                        m.group(1),
+                        (next((l.strip() for l in m.group(0).splitlines()[1:] if l.strip() and not l.startswith("```")), "ejecutada"))[:160],
+                    ),
+                    entry, flags=re.S,
+                )
+                entry = re.sub(r"\n{3,}", "\n\n", entry).strip()
             if len(entry) > cap:
-                truncated.append(entry[:cap].rstrip() + " [...]")
+                truncated.append("[...] " + entry[-cap:].lstrip())
             else:
                 truncated.append(entry)
         return truncated
@@ -18560,6 +24411,28 @@ class Orchestrator:
             return branch_b_raw, 0.5
         if b_failed:
             return branch_a_raw, 0.5
+
+        # AHORRO DE COSTO (pedido explícito del usuario, 2026-09-22): la
+        # síntesis es la 3ra pasada del modelo -- si las dos ramas YA
+        # coinciden en lo esencial, pagarla no compra nada, solo tiempo
+        # de GPU. `agreement` es una similitud LÉXICA (difflib), no
+        # semántica -- dos respuestas pueden decir lo mismo con palabras
+        # distintas y dar un ratio bajo pese a estar de acuerdo, así que
+        # el umbral se deja deliberadamente alto (0.75) para solo saltar
+        # la síntesis cuando el parecido es innegable, nunca por una
+        # coincidencia superficial de estructura. Devuelve la rama más
+        # larga (normalmente la más completa) ya limpia, en vez de
+        # gastar una llamada más para "combinar" dos textos que ya dicen
+        # lo mismo.
+        _TOT_HIGH_AGREEMENT_THRESHOLD = 0.75
+        if agreement >= _TOT_HIGH_AGREEMENT_THRESHOLD:
+            logger.info(
+                "🌳 [ToT] ramas ya coinciden (acuerdo=%.2f >= %.2f) -- se salta la "
+                "síntesis, 1 pasada de costo ahorrada.",
+                agreement, _TOT_HIGH_AGREEMENT_THRESHOLD,
+            )
+            skip_fallback = branch_a_raw if len(branch_a) >= len(branch_b) else branch_b_raw
+            return self._strip_tot_metatext(skip_fallback), agreement
 
         synthesis_prompt = (
             "Combina la mejor información de estas dos versiones para responder la pregunta del usuario.\n\n"
@@ -18852,6 +24725,9 @@ class Orchestrator:
                     )
 
             recent_turns = self.memory_graph.get_recent_history(limit=8)
+            if os.environ.get("SOVNODE_CONV_MEMORY", "1") != "0":
+                with contextlib.suppress(Exception):
+                    recent_turns = self.conversation_memory.recent_window() or recent_turns
             recent_turns = self._truncate_history_entries(recent_turns)
             compacted_context = "\n".join(recent_turns)
             
@@ -18865,6 +24741,10 @@ class Orchestrator:
             compacted_context, web_context_str, metacognitive_context = self._trim_context_to_budget(
                 user_input, compacted_context, web_context_str, metacognitive_context
             )
+            # MEMORIA DE CONVERSACION (ancla + medio): se antepone DESPUES del recorte, que corta por el principio.
+            if os.environ.get("SOVNODE_CONV_MEMORY", "1") != "0":
+                with contextlib.suppress(Exception):
+                    compacted_context = self.conversation_memory.block() + compacted_context
 
             is_fast_gen = decision.path == RoutePath.FAST_PATH
             gen_context = compacted_context
@@ -18915,15 +24795,54 @@ class Orchestrator:
                 gen_predict = max(gen_predict, MemoryGovernor.codegen_num_predict())
                 if mod_is_modify:
                     gen_predict = min(gen_predict, 5120)
-            raw_response, _pt_eval, _pt_done = self._call_llm_raw(
-                gen_prompt,
-                target_model=active_model,
-                lang_override=effective_lang,
-                has_web_evidence=web_search_used,
-                system_override=gen_system,
-                num_predict_override=gen_predict,
-                stop=self._ANSWER_RESTART_STOP_SEQUENCES,
+            # Auto-consistencia (Tree-of-Thoughts) para slow_path genérico:
+            # el router (_classify_turn) ya identificó este turno como
+            # ambiguo/complejo -- no trivial (matemática/código YA se
+            # resuelven aparte si tocan CAS/sandbox; esto es todo lo
+            # demás: análisis conceptual, lógica, respuesta abierta no
+            # determinística). Ahí, y SOLO ahí, se paga el costo de 2
+            # borradores independientes (temperaturas 0.2/0.7) + 1
+            # síntesis -- 3 pasadas del MISMO modelo local en vez de 1,
+            # a cambio de menos errores de razonamiento. Se excluyen los
+            # turnos de archivo (is_file_write/is_file_read): son
+            # ediciones mecánicas, no razonamiento ambiguo, y correr dos
+            # borradores independientes de una edición de archivo
+            # arriesgaría inconsistencias entre ramas sin ningún
+            # beneficio real. `_tree_of_thought_reasoning` ya existía en
+            # este archivo (¡ver su docstring, "Reservado a
+            # SLOW_PATH_GENERIC_REASONING"!) pero nunca se llamaba desde
+            # ningún lado -- esto es la integración que faltaba, no una
+            # función nueva.
+            use_tree_of_thought = (
+                not is_fast_gen and not is_file_write and not is_file_read
+                # Mismo blindaje que en run_turn: no triplicar el costo real
+                # en dólares si el modo Cloud (API paga) está activo.
+                and not (self.cloud_backend_enabled and self.cloud_api_key)
             )
+            if use_tree_of_thought:
+                raw_response, _tot_agreement = self._tree_of_thought_reasoning(
+                    gen_prompt,
+                    active_model,
+                    context_chars=len(gen_context),
+                    lang=effective_lang,
+                    has_web_evidence=web_search_used,
+                )
+                _pt_eval, _pt_done = 0, "tot_synthesis"
+                logger.info(
+                    "🌳 [ToT] slow_path resuelto con doble borrador + síntesis "
+                    "(acuerdo entre ramas=%.2f) en vez de una sola pasada.",
+                    _tot_agreement,
+                )
+            else:
+                raw_response, _pt_eval, _pt_done = self._call_llm_raw(
+                    gen_prompt,
+                    target_model=active_model,
+                    lang_override=effective_lang,
+                    has_web_evidence=web_search_used,
+                    system_override=gen_system,
+                    num_predict_override=gen_predict,
+                    stop=self._ANSWER_RESTART_STOP_SEQUENCES,
+                )
 
             if raw_response.lstrip().startswith("[ERROR"):
                 self._wal.append_response(turn_id, raw_response, outcome="error")
@@ -18969,6 +24888,7 @@ class Orchestrator:
 
             self.memory_graph.store_turn(turn_id, "user", user_input)
             self.memory_graph.store_turn(str(uuid.uuid4()), "assistant", final_response)
+            self._schedule_conversation_compaction()
             self._wal.append_response(turn_id, final_response, outcome=decision.path.value)
 
             if not web_search_used:
@@ -20926,6 +26846,17 @@ class Orchestrator:
         """
         if requests is None or self._session is None:
             return
+        # MEDIDO (2026-11-19): con la nube activa (Claude/Gemini) este precalentado igual cargaba el modelo local de Ollama
+        # en RAM (varios GB) al abrir; con 16 GB la RAM llegaba al 94-97% y la ventana se congelaba 8-14 s. Se espera un
+        # momento a que la app lea la configuracion y, si usa la nube, no se precalienta. SOVNODE_WARM_LOCAL=1 lo fuerza.
+        try:
+            time.sleep(4.0)
+            if (getattr(self, "cloud_backend_enabled", False) and getattr(self, "cloud_api_key", None)
+                    and os.environ.get("SOVNODE_WARM_LOCAL", "0").strip() != "1"):
+                logger.debug("Precalentado omitido: motor en la nube activo.")
+                return
+        except Exception:
+            pass
         try:
             with self._llm_lock:
                 self._session.post(

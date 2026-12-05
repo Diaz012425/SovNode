@@ -263,6 +263,21 @@ def _draw_attach(p: QPainter, r: QRectF, color: str, size: int) -> None:
     p.drawLine(_pt(r, 0.32, 0.5), _pt(r, 0.68, 0.5))
 
 
+def _draw_folder(p: QPainter, r: QRectF, color: str, size: int) -> None:
+    """ES: Carpeta (workspace): pestana + cuerpo redondeado, mismo trazo que el resto. / EN: Folder (workspace)."""
+    p.setPen(_pen(color, size))
+    path = QPainterPath()
+    path.moveTo(_pt(r, 0.12, 0.78))
+    path.lineTo(_pt(r, 0.12, 0.26))
+    path.lineTo(_pt(r, 0.40, 0.26))
+    path.lineTo(_pt(r, 0.48, 0.36))
+    path.lineTo(_pt(r, 0.88, 0.36))
+    path.lineTo(_pt(r, 0.88, 0.78))
+    path.closeSubpath()
+    p.drawPath(path)
+    p.drawLine(_pt(r, 0.12, 0.46), _pt(r, 0.88, 0.46))
+
+
 def _draw_clipboard(p: QPainter, r: QRectF, color: str, size: int) -> None:
     """ES: Copiar texto: portapapeles + líneas de texto. / EN: Copy text: clipboard + text lines."""
     p.setPen(_pen(color, size))
@@ -274,6 +289,16 @@ def _draw_clipboard(p: QPainter, r: QRectF, color: str, size: int) -> None:
     p.setBrush(Qt.BrushStyle.NoBrush)
     for y in (0.38, 0.54, 0.70):
         p.drawLine(_pt(r, 0.34, y), _pt(r, 0.66, y))
+
+
+def _draw_check(p: QPainter, r: QRectF, color: str, size: int) -> None:
+    """ES: Ganchito de 'copiado'. / EN: 'Copied' check mark."""
+    p.setPen(_pen(color, size))
+    path = QPainterPath()
+    path.moveTo(_pt(r, 0.20, 0.54))
+    path.lineTo(_pt(r, 0.42, 0.74))
+    path.lineTo(_pt(r, 0.80, 0.28))
+    p.drawPath(path)
 
 
 _DRAW_FUNCS: Dict[str, Callable[[QPainter, QRectF, str, int], None]] = {
@@ -293,6 +318,8 @@ _DRAW_FUNCS: Dict[str, Callable[[QPainter, QRectF, str, int], None]] = {
     "flask": _draw_flask,
     "clipboard": _draw_clipboard,
     "attach": _draw_attach,
+    "folder": _draw_folder,
+    "check": _draw_check,
 }
 
 ICON_KINDS = tuple(_DRAW_FUNCS.keys())

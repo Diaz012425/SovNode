@@ -49,6 +49,32 @@ def get_system_telemetry() -> Dict[str, Any]:
     return telemetry
 
 
+_telemetry_refreshing = False
+
+
+def get_system_telemetry_nonblocking() -> Dict[str, Any]:
+    """Para la INTERFAZ: devuelve YA lo ultimo medido (o {} la primera vez) y, si esta vencido, lo actualiza en un hilo
+    aparte. Asi PowerShell/nvidia-smi (0.5-6 s) nunca congelan la ventana."""
+    global _telemetry_refreshing
+    now = time.monotonic()
+    stale = _telemetry_cache is None or (now - _telemetry_cache_ts) >= TELEMETRY_CACHE_TTL_SECONDS
+    if stale and not _telemetry_refreshing:
+        _telemetry_refreshing = True
+
+        def _work() -> None:
+            global _telemetry_refreshing
+            try:
+                get_system_telemetry()
+            except Exception:
+                pass
+            finally:
+                _telemetry_refreshing = False
+
+        import threading as _th
+        _th.Thread(target=_work, daemon=True, name="telemetry-refresh").start()
+    return _telemetry_cache or {}
+
+
 def _compute_system_telemetry() -> Dict[str, Any]:
     """ES: Ejecuta las consultas reales de SO, RAM, disco, procesos y GPU (sin caché).
     EN: Runs the actual OS, RAM, disk, process, and GPU queries (uncached)."""

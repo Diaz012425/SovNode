@@ -510,6 +510,9 @@ def render_equation_data_uri(
     return result
 
 
+_PLAIN_NUMBER_RE: Pattern[str] = re.compile(r"^[+\-]?[\d.,]+\s*(\\?%)?$")
+
+
 def extract_equations_as_placeholders(
     text: str,
 ) -> Tuple[str, Dict[str, Tuple[str, Optional[int], Optional[int]]]]:
@@ -546,6 +549,10 @@ def extract_equations_as_placeholders(
 
     def _replace_explicit(match: "re.Match[str]") -> str:
         expr = match.group(1).strip()
+        # Números sueltos que el modelo envolvió en $...$ ("$23$", "$17.5%$",
+        # "$0.0$"): no son fórmulas, se muestran como texto normal sin los $.
+        if expr and _PLAIN_NUMBER_RE.match(expr):
+            return expr.replace("\\%", "%")
         if not expr or not (_looks_like_equation(expr) or _looks_like_bare_variable(expr)):
             return match.group(0)
         return _try_render(expr, match.group(0))

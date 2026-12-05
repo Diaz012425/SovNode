@@ -42,7 +42,7 @@ EMBEDDING_MODE_HASH_FALLBACK = "hash_fallback"
 EMBEDDING_MODE_UNAVAILABLE = "unavailable"
 
 _LOCAL_EMBEDDING_MODEL_NAME = os.getenv(
-    "SOVNODE_LOCAL_EMBED_MODEL", "sentence-transformers/all-MiniLM-L6-v2"
+    "SOVNODE_LOCAL_EMBED_MODEL", "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 )
 _LOCAL_EMBEDDING_CACHE_DIR = os.getenv(
     "SOVNODE_LOCAL_EMBED_CACHE_DIR",
@@ -122,11 +122,21 @@ def get_embedding_with_mode(text: str, dim: int = 384) -> Tuple[Optional[List[fl
     if model is not None:
         try:
             vector = next(iter(model.embed([text[:4000]])))
-            return _fit_dimension([float(v) for v in vector], dim), EMBEDDING_MODE_SEMANTIC
+            return _l2_normalize(_fit_dimension([float(v) for v in vector], dim)), EMBEDDING_MODE_SEMANTIC
         except Exception as exc:
             logger.debug("Embedding local falló (%s); usando fallback hash.", exc)
 
     return _hash_fallback_embedding(text, dim), EMBEDDING_MODE_HASH_FALLBACK
+
+
+def _l2_normalize(vector: List[float]) -> List[float]:
+    """ES: Normaliza a norma 1. Algunos modelos (p. ej. el multilingüe) devuelven
+    vectores sin normalizar y la similitud de rag_faiss (1 - dist/2) asume norma 1.
+    EN: L2-normalizes the vector; rag_faiss similarity (1 - dist/2) assumes unit norm."""
+    norm = sum(v * v for v in vector) ** 0.5
+    if norm <= 0:
+        return vector
+    return [v / norm for v in vector]
 
 
 def _fit_dimension(vector: List[float], dim: int) -> List[float]:
@@ -213,7 +223,7 @@ def get_embeddings_with_mode_batch(
             batch_vectors = list(model.embed([cleaned[i][:4000] for i in non_empty_idx]))
             for idx, vector in zip(non_empty_idx, batch_vectors):
                 results[idx] = (
-                    _fit_dimension([float(v) for v in vector], dim),
+                    _l2_normalize(_fit_dimension([float(v) for v in vector], dim)),
                     EMBEDDING_MODE_SEMANTIC,
                 )
             return results

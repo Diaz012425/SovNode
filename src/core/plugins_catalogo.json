@@ -1,0 +1,141 @@
+{
+ "nota": "Catálogo de SovNode. 'verificado' = el repositorio es de la cuenta oficial de la empresa en GitHub (revisado a mano el 4-dic-2026). No es una auditoría del código: SovNode solo usa el texto de las skills.",
+ "plugins": [
+  {
+   "id": "unity",
+   "nombre": "Unity",
+   "repo": "Unity-Technologies/unity-agent-plugin",
+   "subdir": "",
+   "dueno": "Unity-Technologies",
+   "verificado": true,
+   "categoria": "mas_usados",
+   "descripcion": "Plugin oficial de Unity: skills de desarrollo de juegos, monetización y rendimiento.",
+   "palabras": [
+    "unity"
+   ],
+   "nota": "Las skills que controlan el Editor necesitan la Unity CLI; SovNode usa sus guías."
+  },
+  {
+   "id": "frontend-design",
+   "nombre": "Frontend design",
+   "repo": "anthropics/claude-plugins-official",
+   "subdir": "plugins/frontend-design",
+   "dueno": "anthropics",
+   "verificado": true,
+   "categoria": "mas_usados",
+   "descripcion": "Guía de diseño de interfaces con personalidad: tipografía, color y composición.",
+   "palabras": [
+    "pagina",
+    "web",
+    "landing",
+    "interfaz",
+    "frontend",
+    "diseño",
+    "sitio",
+    "diseno",
+    "page",
+    "website",
+    "web site",
+    "front end",
+    "ui",
+    "user interface"
+   ],
+   "nota": ""
+  },
+  {
+   "id": "meshy",
+   "nombre": "Meshy",
+   "repo": "meshy-dev/meshy-3d-agent",
+   "subdir": "",
+   "dueno": "meshy-dev",
+   "verificado": true,
+   "categoria": "mas_usados",
+   "descripcion": "Modelos 3D, texturas y animaciones con Meshy, y su preparación para imprimir en 3D.",
+   "palabras": [
+    "meshy",
+    "modelo 3d",
+    "modelos 3d",
+    "impresión 3d",
+    "imprimir en 3d",
+    "rigging",
+    "3d model",
+    "3d print",
+    "rig"
+   ],
+   "nota": "Generar de verdad necesita la CLI de Meshy y una cuenta Pro; SovNode solo usa sus instrucciones."
+  },
+  {
+   "id": "superpowers",
+   "nombre": "Superpowers",
+   "repo": "obra/superpowers",
+   "subdir": "",
+   "dueno": "obra",
+   "verificado": false,
+   "categoria": "mas_usados",
+   "descripcion": "Skills de desarrollo: pruebas primero (TDD), depuración, planes y revisión de código.",
+   "palabras": [
+    "depurar",
+    "debug",
+    "tdd",
+    "bug",
+    "plan de implementacion",
+    "revision de codigo",
+    "code review",
+    "implementation plan",
+    "fix the error"
+   ],
+   "nota": ""
+  },
+  {
+   "id": "playground",
+   "nombre": "Playground",
+   "repo": "anthropics/claude-plugins-official",
+   "subdir": "plugins/playground",
+   "dueno": "anthropics",
+   "verificado": true,
+   "categoria": "flujos",
+   "descripcion": "Exploradores HTML interactivos de un solo archivo, con controles y vista previa en vivo.",
+   "palabras": [
+    "playground",
+    "interactivo",
+    "explorador",
+    "interactive explorer"
+   ],
+   "nota": ""
+  },
+  {
+   "id": "skill-creator",
+   "nombre": "Skill creator",
+   "repo": "anthropics/claude-plugins-official",
+   "subdir": "plugins/skill-creator",
+   "dueno": "anthropics",
+   "verificado": true,
+   "categoria": "flujos",
+   "descripcion": "Crea skills nuevas, mejora las que existen y mide cómo rinden.",
+   "palabras": [
+    "skill"
+   ],
+   "nota": ""
+  },
+  {
+   "id": "math-olympiad",
+   "nombre": "Math olympiad",
+   "repo": "anthropics/claude-plugins-official",
+   "subdir": "plugins/math-olympiad",
+   "dueno": "anthropics",
+   "verificado": true,
+   "categoria": "flujos",
+   "descripcion": "Matemáticas de competencia (IMO, Putnam) con verificación adversarial de cada paso.",
+   "palabras": [
+    "olimpiada",
+    "imo",
+    "putnam",
+    "demostracion",
+    "demuestra",
+    "olympiad",
+    "proof"
+   ],
+   "nota": ""
+  }
+ ]
+}

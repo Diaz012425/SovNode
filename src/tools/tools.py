@@ -32,6 +32,171 @@ import functools
 import traceback
 import logging
 
+
+# ---------------------------------------------------------------------------------------------
+# GUARDAS DE ESCRITURA .py (EXPERIMENTO 27 nov, copia). Medido en poly_bench (30 ejercicios, modo completo):
+#  - grade-school: write_file reescribio el archivo y BORRO el metodo `added()` del stub -> 5 tests con error.
+#  - connect: una edicion introdujo `starts_set`, un nombre que no existe en ningun lado -> NameError en 9 tests.
+# (1) restaura definiciones que el modelo borro sin que el pedido hablara de borrar (gratis, sin llamadas);
+# (2) rechaza (sin escribir) el codigo que usa nombres no definidos, para que el modelo lo corrija en el mismo turno.
+# Interruptores: SOVNODE_GUARD_DEFS=0, SOVNODE_GUARD_NAMES=0. El orquestador fija _TURN_ALLOWS_REMOVAL por turno.
+# ---------------------------------------------------------------------------------------------
+_TURN_ALLOWS_REMOVAL = False
+
+
+def _py_estructura(src: str):
+    """(defs de primer nivel {nombre: nodo}, metodos {(clase, metodo): nodo}, constantes {nombre: nodo})"""
+    tree = ast.parse(src)
+    tops, metodos, consts = {}, {}, {}
+    for n in tree.body:
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            tops[n.name] = n
+            if isinstance(n, ast.ClassDef):
+                for m in n.body:
+                    if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        metodos[(n.name, m.name)] = m
+        elif isinstance(n, (ast.Assign, ast.AnnAssign)):
+            targets = n.targets if isinstance(n, ast.Assign) else [n.target]
+            for t in targets:
+                for x in ast.walk(t):
+                    if isinstance(x, ast.Name):
+                        consts.setdefault(x.id, n)
+    return tree, tops, metodos, consts
+
+
+def _segmento(lines, node):
+    ini = min([node.lineno] + [d.lineno for d in getattr(node, "decorator_list", [])]) - 1
+    return lines[ini:node.end_lineno]
+
+
+def _restaurar_defs(old: str, new: str):
+    """Devuelve (new_restaurado, [nombres restaurados]). Nunca lanza: ante cualquier duda devuelve new tal cual."""
+    try:
+        if os.environ.get("SOVNODE_GUARD_DEFS", "1") == "0" or _TURN_ALLOWS_REMOVAL or not old.strip():
+            return new, []
+        _o, o_tops, o_met, o_con = _py_estructura(old)
+        n_tree, n_tops, n_met, n_con = _py_estructura(new)
+        o_lines = old.splitlines()
+        n_defined = set(n_tops) | set(n_con) | {
+            (a.asname or a.name).split(".")[0] for x in ast.walk(n_tree) if isinstance(x, (ast.Import, ast.ImportFrom)) for a in x.names}
+        restaurados = []
+        out = new.splitlines()
+        # metodos que faltan dentro de una clase que sigue existiendo (de abajo hacia arriba para no mover lineas)
+        faltan_met = [(c, m) for (c, m) in o_met if c in n_tops and (c, m) not in n_met]
+        for c in sorted({c for c, _ in faltan_met}, key=lambda c: -n_tops[c].end_lineno):
+            bloque = []
+            for (cc, m) in faltan_met:
+                if cc == c:
+                    bloque += [""] + _segmento(o_lines, o_met[(cc, m)])
+                    restaurados.append("%s.%s" % (cc, m))
+            fin = n_tops[c].end_lineno
+            out[fin:fin] = bloque
+        # funciones/clases de primer nivel que desaparecieron por completo: al final (antes del if __name__)
+        faltan_top = [k for k in o_tops if k not in n_defined]
+        if faltan_top:
+            bloque = []
+            for k in faltan_top:
+                bloque += ["", ""] + _segmento(o_lines, o_tops[k])
+                restaurados.append(k)
+            pos = len(out)
+            for i, ln in enumerate(out):
+                if re.match(r"if\s+__name__\s*==", ln):
+                    pos = i
+                    break
+            out[pos:pos] = bloque + [""]
+        # constantes de modulo (p. ej. WHITE = ...) que desaparecieron: arriba, despues de los imports
+        faltan_con = [k for k in o_con if k not in n_defined and k not in o_tops]
+        if faltan_con:
+            nodos = []
+            for k in faltan_con:
+                if o_con[k] not in nodos:
+                    nodos.append(o_con[k])
+            bloque = []
+            for nd in nodos:
+                bloque += _segmento(o_lines, nd)
+            restaurados += faltan_con
+            pos = 0
+            for nd in ast.parse("\n".join(out)).body:
+                if isinstance(nd, (ast.Import, ast.ImportFrom)) or (
+                        isinstance(nd, ast.Expr) and isinstance(getattr(nd, "value", None), ast.Constant) and pos == 0):
+                    pos = nd.end_lineno
+                else:
+                    break
+            out[pos:pos] = bloque
+        if not restaurados:
+            return new, []
+        res = "\n".join(out) + ("\n" if new.endswith("\n") else "")
+        ast.parse(res)
+        return res, restaurados
+    except Exception:
+        return new, []
+
+
+_NOMBRES_EXTRA = {"__file__", "__name__", "__doc__", "__builtins__", "__spec__", "__loader__", "__package__",
+                  "__path__", "__annotations__", "__dict__", "__class__", "__qualname__", "__module__", "__debug__"}
+
+
+def _nombres_no_definidos(src: str, fname: str = "<archivo>"):
+    """Nombres que el codigo USA (fuera de anotaciones) y no estan definidos en ningun lado del modulo ni son builtins.
+    Devuelve [(nombre, linea)]. Conservador: ante import *, exec/globals() o cualquier error devuelve []."""
+    try:
+        if os.environ.get("SOVNODE_GUARD_NAMES", "1") == "0":
+            return []
+        if re.search(r"^\s*from\s+\S+\s+import\s+\*|\bexec\s*\(|\bglobals\s*\(\s*\)\s*\[|__getattr__|\bsetattr\s*\(\s*sys\.modules", src, re.M):
+            return []
+        import builtins as _b
+        import symtable as _st
+        tree = ast.parse(src)
+        top = _st.symtable(src, fname, "exec")
+        definidos = set(dir(_b)) | _NOMBRES_EXTRA
+
+        def juntar(t):
+            for s in t.get_symbols():
+                if t.get_type() == "module" or (s.is_declared_global() and s.is_assigned()):
+                    if s.is_assigned() or s.is_imported() or s.is_namespace() or getattr(s, "is_parameter", lambda: False)():
+                        definidos.add(s.get_name())
+            for c in t.get_children():
+                juntar(c)
+        juntar(top)
+        # tambien cuenta como definido todo lo que se asigna/importa/define en CUALQUIER lugar (evita falsos positivos raros)
+        for x in ast.walk(tree):
+            if isinstance(x, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                definidos.add(x.name)
+            elif isinstance(x, (ast.Import, ast.ImportFrom)):
+                for a in x.names:
+                    definidos.add((a.asname or a.name).split(".")[0])
+            elif isinstance(x, ast.Name) and isinstance(x.ctx, (ast.Store, ast.Del)):
+                definidos.add(x.id)
+            elif isinstance(x, ast.arg):
+                definidos.add(x.arg)
+            elif isinstance(x, ast.ExceptHandler) and x.name:
+                definidos.add(x.name)
+            elif isinstance(x, (ast.MatchAs, ast.MatchStar)) and getattr(x, "name", None):
+                definidos.add(x.name)
+        anot = set()
+        for x in ast.walk(tree):
+            for a in ([getattr(x, "returns", None), getattr(x, "annotation", None)]):
+                if a is not None:
+                    anot.update(id(y) for y in ast.walk(a))
+        malos = []
+        vistos = set()
+        for x in ast.walk(tree):
+            if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Load) and id(x) not in anot \
+                    and x.id not in definidos and x.id not in vistos:
+                vistos.add(x.id)
+                malos.append((x.id, x.lineno))
+        return sorted(malos, key=lambda t: t[1])
+    except Exception:
+        return []
+
+
+def _aviso_nombres(nombre_archivo, malos, accion):
+    lista = ", ".join("'%s' (linea %d)" % (n, l) for n, l in malos[:6])
+    return (f"[SANDBOX WRITE ERROR]: No se {accion} '{nombre_archivo}' -- el codigo usa nombres que NO estan "
+            f"definidos en ningun lado del archivo: {lista}. Al ejecutarlo daria NameError. Define esos nombres "
+            "(o usa el nombre correcto que ya existe) y vuelve a intentarlo.")
+
+
 logger = logging.getLogger("SovNode.Tools")
 
 
@@ -139,6 +304,149 @@ _GUI_BLOCKING_IMPORT_RE = re.compile(
     r"|from\s+(?:pygame|tkinter|Tkinter|PyQt5|PyQt6|PySide2|PySide6)\b)",
     re.IGNORECASE | re.MULTILINE,
 )
+
+
+_READ_FOOTER_BUDGET = 1400   # reservado para el aviso + mapa del archivo (el total sigue <= MAX_READ_FILE_OUTPUT_CHARS)
+
+
+def _file_outline(path: str, text: str, max_chars: int = 900, after_line: int = 0) -> str:
+    """Mapa 'línea: referencia' de lo que queda DESPUÉS de `after_line` (lo que el modelo aún no vio): clases/funciones
+    de un .py y comentarios-título de sección (útil en scripts sin funciones). Vacío si no es .py. Nunca lanza."""
+    try:
+        if not str(path).lower().endswith((".py", ".pyw")):
+            return ""
+        import ast as _ast
+        entries = []
+        try:
+            for node in _ast.walk(_ast.parse(text)):
+                if isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef, _ast.ClassDef)) and node.lineno > after_line:
+                    entries.append((node.lineno, ("class " if isinstance(node, _ast.ClassDef) else "def ") + node.name))
+        except SyntaxError:
+            pass
+        for i, ln in enumerate(text.splitlines(), start=1):
+            st = ln.strip()
+            if i > after_line and st.startswith("# ") and len(ln) - len(ln.lstrip()) <= 4 and 4 <= len(st) <= 70:
+                entries.append((i, "# " + st[2:].strip()[:50]))
+        entries.sort()
+        out, used = [], 0
+        for lineno, label in entries:
+            piece = f"L{lineno} {label}"
+            if used + len(piece) + 2 > max_chars:
+                out.append("...")
+                break
+            out.append(piece)
+            used += len(piece) + 2
+        return "; ".join(out)
+    except Exception:
+        return ""
+
+
+_MAP_FIRST_MIN_LINES = int(os.environ.get("SOVNODE_READ_MAP_MIN_LINES", "150") or 150)
+_MAP_FIRST_MIN_CHARS = int(os.environ.get("SOVNODE_READ_MAP_MIN_CHARS", "6000") or 6000)
+_MAP_FIRST_HEAD_LINES = 30
+_MAP_MAX_CHARS = 6000
+
+
+def _file_map_first(path: str, content: str):
+    """Lectura 'mapa primero' (ver code_map.py): para .py grandes devuelve el MAPA de bloques en vez del codigo entero.
+    None si no aplica (se usa la lectura de siempre)."""
+    try:
+        if os.environ.get("SOVNODE_READ_MAP_FIRST", "1") == "0":
+            return None
+        total = content.count("\n") + 1
+        if total < _MAP_FIRST_MIN_LINES or len(content) < _MAP_FIRST_MIN_CHARS:
+            return None
+        import code_map as _cm
+        m = _cm.get_map(path, content)
+        if m is None:
+            return None
+        body, level = _cm.render_map_body(m, None, _MAP_MAX_CHARS)
+        lvl_note = (" (NIVEL 1: archivo muy grande, solo bloques de primer nivel)" if level == "nivel1" else "")
+        return (
+            f"[MAPA de '{path}': {m['total']} lineas / {len(content)} caracteres{lvl_note}. No se muestra el codigo completo para no gastar tokens. "
+            "Para ver codigo llama read_file con start_line y end_line del bloque que necesites (puedes pedir varios bloques). "
+            "Entre corchetes: 'lee' = nombres que el bloque usa y que se definen en OTRO bloque; 'escribe' = nombres que el bloque define o cambia y que otros bloques usan. "
+            "Si vas a cambiar un bloque, lee tambien los bloques con los que se conecta. "
+            "Para EDITAR: lee primero el bloque exacto y usa un old_str corto copiado de ahi.]\n\n"
+            f"--- Inicio del archivo (lineas 1-{min(30, m['total'])}: imports/constantes) ---\n{m['head']}\n\n"
+            "--- Mapa (lineas inicio-fin, nombre, descripcion) ---\n" + body
+        )
+    except Exception:
+        return None
+
+
+def _file_zone_map(path: str, content: str, s: int, e: int):
+    """Rango pedido demasiado grande para leerlo entero: devuelve el mapa detallado de esa zona."""
+    try:
+        if os.environ.get("SOVNODE_READ_MAP_FIRST", "1") == "0":
+            return None
+        import code_map as _cm
+        m = _cm.get_map(path, content)
+        if m is None:
+            return None
+        body, _lvl = _cm.render_map_body(m, (s, e), _MAP_MAX_CHARS)
+        if not body.strip():
+            return None
+        return (f"[ZONA L{s}-{e} de '{path}' demasiado grande para leerla entera: este es su MAPA detallado. "
+                "Pide con start_line/end_line solo los bloques que necesites.]\n" + body)
+    except Exception:
+        return None
+
+
+def _read_file_with_ranges(path: str, content: str, start_line, end_line, max_chars: int) -> str:
+    """Lectura por rangos de líneas + corte en límite de línea (no a mitad de línea) con aviso de cómo seguir."""
+    def _to_int(v):
+        try:
+            return int(v) if v not in (None, "") else None
+        except (TypeError, ValueError):
+            return None
+
+    lines = content.splitlines(keepends=True)
+    total = len(lines)
+    s, e = _to_int(start_line), _to_int(end_line)
+    if s is not None or e is not None:
+        s = max(1, s or 1)
+        e = min(total, e if e is not None else total)
+        if s > total:
+            return f"[SANDBOX ERROR]: el archivo '{path}' tiene solo {total} líneas (pediste desde la {s})."
+        if sum(len(x) for x in lines[s - 1:e]) > max_chars:
+            _zm = _file_zone_map(path, content, s, e)
+            if _zm is not None:
+                return _zm
+        header = f"[Líneas {s}-{e} de {total} de '{path}']\n"
+        budget = max(500, max_chars - len(header) - 300)
+        chunk, used, last = [], 0, s - 1
+        for i in range(s - 1, e):
+            if used + len(lines[i]) > budget and chunk:
+                break
+            chunk.append(lines[i]); used += len(lines[i]); last = i + 1
+        tail = ""
+        if last < e:
+            tail = f"\n[...el rango pedido continúa: llama read_file con start_line={last + 1} (hasta la línea {e}).]"
+        elif last < total:
+            tail = f"\n[Fin del rango. El archivo sigue hasta la línea {total}.]"
+        return header + "".join(chunk) + tail
+    _mapped = _file_map_first(path, content)
+    if _mapped is not None:
+        return _mapped
+    if len(content) <= max_chars:
+        return content
+    budget = max_chars - _READ_FOOTER_BUDGET
+    chunk, used = [], 0
+    for ln in lines:
+        if used + len(ln) > budget and chunk:
+            break
+        chunk.append(ln); used += len(ln)
+    shown = len(chunk)
+    outline = _file_outline(path, content, after_line=shown)
+    footer = (
+        f"\n\n[...ARCHIVO GRANDE: '{path}' tiene {total} líneas / {len(content)} caracteres. "
+        f"Se muestran las líneas 1-{shown}. Para ver el resto llama read_file con start_line={shown + 1} "
+        f"(y end_line, unas {max(60, shown // 2)} líneas por llamada)."
+        + (f" Mapa de lo que sigue (línea: referencia): {outline}." if outline else "")
+        + "]"
+    )
+    return "".join(chunk) + footer
 
 
 def _truncate_tool_output(text: str, label: str, max_chars: int = MAX_TOOL_OUTPUT_CHARS) -> str:
@@ -763,6 +1071,9 @@ class ToolSandbox:
             candidate = token.strip("\"'")
             if not candidate or candidate.startswith("-"):
                 continue
+            # "0:", "10:" (slices o dicts dentro de codigo) no son unidades de disco: una unidad es UNA letra.
+            if re.fullmatch(r"\d+:", candidate):
+                continue
             try:
                 expanded = os.path.expandvars(candidate)
                 path_obj = Path(expanded)
@@ -901,20 +1212,34 @@ class ToolSandbox:
                     pass
 
     @retry_on_failure(retries=2, delay=0.5)
-    def read_file_safely(self, path: str) -> str:
+    def read_file_safely(self, path: str, start_line=None, end_line=None) -> str:
         try:
             target = self.validate_path(path)
             if not target.exists():
                 return f"[SANDBOX ERROR]: El archivo '{path}' no existe."
             content = target.read_text(encoding="utf-8", errors="replace")
-            return _truncate_tool_output(
-                content, label=f"el archivo '{path}'",
-                max_chars=MAX_READ_FILE_OUTPUT_CHARS,
-            )
+            # Un archivo grande ya no se corta a ciegas a mitad de línea: se muestra por líneas completas, con
+            # un mapa de definiciones y cómo pedir el resto (start_line/end_line).
+            return _read_file_with_ranges(path, content, start_line, end_line, MAX_READ_FILE_OUTPUT_CHARS)
         except Exception as exc:
             return f"[SANDBOX READ ERROR]: {exc}"
 
     @retry_on_failure(retries=2, delay=0.5)
+    def _anotar_libreta(self, target, accion: str = "escrito") -> None:
+        """Apunta en la libreta de trabajo (ver libreta.py) el archivo recien escrito/editado, con el pedido del turno.
+        2-dic: tambien avisa al panel "Progreso" (sesion_eventos) para que aparezca en Salidas."""
+        try:
+            import sesion_eventos as _SEV
+            _SEV.avisar("archivo", ruta=str(target), accion=accion)
+        except Exception:
+            pass
+        try:
+            import libreta as _LB
+            rel = os.path.relpath(str(target), str(self.root_dir)).replace("\\", "/")
+            _LB.registrar(self.root_dir, rel, getattr(self, "pedido_actual", ""), getattr(self, "resumen_actual", ""), "herramienta")
+        except Exception:
+            pass
+
     def write_file_safely(self, path: str, content: str) -> str:
         try:
             target = self.validate_path(path, for_write=True)
@@ -961,9 +1286,21 @@ class ToolSandbox:
                         "(no un fragmento) y volvé a llamar a write_file; no "
                         "repitas el mismo contenido roto."
                     )
+            _restaurados = []
+            if target.suffix.lower() == ".py":
+                if target.exists():
+                    _prev = target.read_text(encoding="utf-8", errors="replace")
+                    content, _restaurados = _restaurar_defs(_prev, content)
+                _malos = _nombres_no_definidos(content, target.name)
+                if _malos:
+                    return _aviso_nombres(target.name, _malos, "escribio")
             target.parent.mkdir(parents=True, exist_ok=True)
+            _existia = target.exists()
             target.write_text(content, encoding="utf-8")
-            return f"Archivo escrito exitosamente en '{target.name}' ({len(content)} bytes)."
+            _nota = (" NOTA: restaure definiciones que existian y faltaban en tu version: %s." % ", ".join(_restaurados)) if _restaurados else ""
+            self._anotar_libreta(target)
+            _verbo = "reescrito" if _existia else "escrito"
+            return f"Archivo {_verbo} exitosamente en '{target.name}' ({len(content)} bytes).{_nota}"
         except Exception as exc:
             return f"[SANDBOX WRITE ERROR]: {exc}"
 
@@ -1016,6 +1353,14 @@ class ToolSandbox:
                     "write_file, no edit_file."
                 )
 
+            if isinstance(edits, str):
+                try:
+                    from tools.edits_coerce import coerce_edits as _ce
+                except Exception:
+                    from edits_coerce import coerce_edits as _ce
+                _fixed = _ce(edits)
+                if _fixed:
+                    edits = _fixed
             if edits:
                 if not isinstance(edits, list):
                     return (
@@ -1075,12 +1420,21 @@ class ToolSandbox:
                         f"sintaxis en la línea {exc.lineno}: {exc.msg}. Revisá "
                         "'old_str'/'new_str' y volvé a intentar."
                     )
+            _restaurados = []
+            if target.suffix.lower() == ".py":
+                new_content, _restaurados = _restaurar_defs(current, new_content)
+                _malos = [m for m in _nombres_no_definidos(new_content, target.name)
+                          if m[0] not in {x for x, _l in _nombres_no_definidos(current, target.name)}]
+                if _malos:
+                    return _aviso_nombres(target.name, _malos, "aplico el cambio en")
             target.write_text(new_content, encoding="utf-8")
             n = len(edit_list)
+            self._anotar_libreta(target, "editado")
             detail = f" ({n} ediciones aplicadas)" if n > 1 else ""
+            _nota = (" NOTA: restaure definiciones que tu cambio habia borrado: %s." % ", ".join(_restaurados)) if _restaurados else ""
             return (
                 f"Archivo '{target.name}' editado exitosamente "
-                f"({len(current)} -> {len(new_content)} bytes){detail}."
+                f"({len(current)} -> {len(new_content)} bytes){detail}.{_nota}"
             )
         except Exception as exc:
             return f"[SANDBOX WRITE ERROR]: {exc}"
@@ -1163,12 +1517,15 @@ class LocalToolDispatcher:
 
         if DEV_MODE:
             self.register_tool("run_cmd", lambda command: self.sandbox.run_cmd_safely(command))
-            self.register_tool("read_file", lambda path: self.sandbox.read_file_safely(path))
+            self.register_tool("read_file", lambda path, start_line=None, end_line=None: self.sandbox.read_file_safely(path, start_line, end_line))
             self.register_tool("write_file", lambda path, content="": self.sandbox.write_file_safely(path, content))
             self.register_tool(
                 "edit_file",
-                lambda path, old_str="", new_str="", edits=None: self.sandbox.edit_file_safely(
-                    path, old_str, new_str, edits
+                lambda path, old_str="", new_str="", edits=None, content=None: (
+                    # el modelo a veces manda `content` a edit_file: sin old_str/edits eso es reescribir el archivo
+                    self.sandbox.write_file_safely(path, content)
+                    if (content is not None and not old_str and not edits)
+                    else self.sandbox.edit_file_safely(path, old_str, new_str, edits)
                 ),
             )
 
