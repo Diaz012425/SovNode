@@ -54,6 +54,7 @@ to the same source of truth to keep them from drifting apart.
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -127,9 +128,21 @@ def ensure_pyinstaller() -> None:
         _fail("PyInstaller es necesario para empaquetar. Instalalo con "
               "'pip install pyinstaller' y volvé a correr este script.")
 
-    subprocess.run(
-        [sys.executable, "-m", "pip", "install", "pyinstaller"], check=True
-    )
+    r = subprocess.run([sys.executable, "-m", "pip", "install", "pyinstaller"])
+    if r.returncode != 0:   # 5-dic: p. ej. un Python de uv ("externally-managed-environment") no deja instalar con pip
+        _fail("No se pudo instalar PyInstaller en este Python:\n    %s\n"
+              "Usa el MISMO Python con el que abres SovNode (el que tiene PyQt6). Desde esta carpeta:\n"
+              "    python -m pip install pyinstaller\n    python build.py" % sys.executable)
+
+
+def ensure_same_python() -> None:
+    """5-dic: si este Python no tiene PyQt6, no es el que usa SovNode y el .exe saldria roto. Se avisa antes de empezar."""
+    try:
+        import PyQt6  # noqa: F401
+    except ImportError:
+        _fail("Este Python no tiene PyQt6, asi que no es el que usa SovNode:\n    %s\n"
+              "Abre una terminal en esta carpeta y corre:  python build.py\n"
+              "(en VS Code: Ctrl+Shift+P > 'Python: Select Interpreter' y elige el Python donde instalaste SovNode)." % sys.executable)
 
 
 def clean_previous_build() -> None:
@@ -146,14 +159,38 @@ def run_pyinstaller() -> None:
     consola.
     EN: Runs PyInstaller against SovNode.spec with output visible on the
     console."""
-    if not SPEC_FILE.exists():
-        _fail(f"No se encontró {SPEC_FILE.name} en {PROJECT_ROOT}.")
-
-    print(f"\n[build] Corriendo PyInstaller sobre {SPEC_FILE.name}...\n")
-    result = subprocess.run(
-        [sys.executable, "-m", "PyInstaller", "--noconfirm", str(SPEC_FILE)],
-        cwd=PROJECT_ROOT,
-    )
+    if SPEC_FILE.exists():
+        print(f"\n[build] Corriendo PyInstaller sobre {SPEC_FILE.name}...\n")
+        cmd = [sys.executable, "-m", "PyInstaller", "--noconfirm", str(SPEC_FILE)]
+    else:
+        # 5-dic: sin SovNode.spec. Mismas opciones que tenia el .spec (ventana sin consola, icono, rutas de src) + los archivos
+        # de datos que los modulos leen junto a si mismos (kit web, estilos, plugins incluidos, iconos...): en el .exe esos
+        # modulos viven en la raiz del paquete, asi que sus datos van ahi con la misma estructura.
+        print("\n[build] No hay SovNode.spec: se arman las opciones aqui mismo.\n")
+        cmd = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--windowed", "--name", APP_NAME]
+        if (PROJECT_ROOT / "logo.ico").exists():
+            cmd += ["--icon", "logo.ico"]
+        for d in ("src", "src/core", "src/tools", "src/ui"):
+            cmd += ["--paths", d]
+        datos = [("logo.ico", "."), ("src/logo.png", "src"), ("assets/fonts", "assets/fonts")]
+        for sub in ("src/core", "src/ui", "src/tools"):
+            base = PROJECT_ROOT / sub
+            if not base.is_dir():
+                continue
+            for item in sorted(base.iterdir()):
+                if item.name == "__pycache__" or item.suffix in (".py", ".pyc") or ".bak" in item.name or ".pre_" in item.name:
+                    continue
+                if item.is_dir():
+                    if any(f.suffix not in (".py", ".pyc") for f in item.rglob("*") if f.is_file()):
+                        datos.append((f"{sub}/{item.name}", item.name))
+                else:
+                    datos.append((f"{sub}/{item.name}", "."))
+        for origen, destino in datos:
+            if (PROJECT_ROOT / origen).exists():
+                cmd += ["--add-data", f"{origen}{os.pathsep}{destino}"]
+        print("[build] Archivos de datos incluidos: %d" % sum(1 for o, _ in datos if (PROJECT_ROOT / o).exists()))
+        cmd.append("src/ui/sovnode_qt.py")
+    result = subprocess.run(cmd, cwd=PROJECT_ROOT)
     if result.returncode != 0:
         _fail(
             "PyInstaller terminó con errores (ver la salida de arriba) — "
@@ -181,6 +218,7 @@ def main() -> None:
     and final zip."""
     print(f"=== Empaquetando {APP_NAME} ===\n")
     icon_path = resolve_icon()
+    ensure_same_python()
     ensure_pyinstaller()
     clean_previous_build()
     run_pyinstaller()
