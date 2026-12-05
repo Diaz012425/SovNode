@@ -1,0 +1,18 @@
+{
+ "id": "piezas-3d",
+ "nombre": "Modelos 3D por piezas (ejemplo)",
+ "tipo": "skill",
+ "version": "0.1",
+ "autor": "SovNode",
+ "descripcion": "Ejemplo de skill: arma objetos 3D combinando piezas simples con proporciones. Su efecto en la calidad está sin medir.",
+ "palabras": [
+  "modelo 3d",
+  "objeto 3d",
+  "en 3d"
+ ],
+ "instrucciones": "instrucciones.md",
+ "activo_por_defecto": false,
+ "archivos": [
+  "instrucciones.md"
+ ]
+}
