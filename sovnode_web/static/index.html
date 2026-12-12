@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SovNode Web — slice mínimo</title>
+<style>
+  :root {
+    --blue: #1f4e79; --blue-light: #e8f0f7; --gray: #555; --bg: #fafafa;
+    --border: #ddd; --green: #1a7f37; --red: #b3261e;
+  }
+  * { box-sizing: border-box; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    max-width: 900px; margin: 0 auto; padding: 24px 20px 60px;
+    background: var(--bg); color: #1a1a1a;
+  }
+  h1 { color: var(--blue); font-size: 1.5rem; margin-bottom: 4px; }
+  .subtitle { color: var(--gray); font-size: 0.9rem; margin-bottom: 20px; }
+  #status { font-size: 0.85rem; padding: 8px 12px; border-radius: 6px; margin-bottom: 20px; }
+  #status.loading { background: #fff3cd; color: #664d03; }
+  #status.ready { background: var(--blue-light); color: var(--blue); }
+  label { display: block; font-weight: 600; margin-bottom: 4px; font-size: 0.9rem; }
+  input[type=password], input[type=text], textarea {
+    width: 100%; padding: 10px; border: 1px solid var(--border); border-radius: 6px;
+    font-size: 0.95rem; margin-bottom: 14px; font-family: inherit;
+  }
+  textarea { min-height: 80px; resize: vertical; }
+  .hint { color: var(--gray); font-size: 0.8rem; margin-top: -10px; margin-bottom: 14px; }
+  button {
+    background: var(--blue); color: white; border: none; padding: 10px 22px;
+    border-radius: 6px; font-size: 0.95rem; cursor: pointer; font-weight: 600;
+  }
+  button:disabled { background: #999; cursor: not-allowed; }
+  #result { margin-top: 28px; display: none; }
+  .metric-row { display: flex; gap: 12px; margin: 16px 0; flex-wrap: wrap; }
+  .metric {
+    flex: 1; min-width: 140px; background: white; border: 1px solid var(--border);
+    border-radius: 8px; padding: 14px; text-align: center;
+  }
+  .metric .value { font-size: 1.6rem; font-weight: 700; color: var(--blue); }
+  .metric.savings .value { color: var(--green); }
+  .metric .label { font-size: 0.78rem; color: var(--gray); margin-top: 2px; }
+  .bar-wrap { background: #eee; border-radius: 4px; height: 10px; overflow: hidden; margin: 6px 0 18px; }
+  .bar { background: var(--blue); height: 100%; }
+  details { background: white; border: 1px solid var(--border); border-radius: 8px; padding: 12px 16px; margin-bottom: 14px; }
+  summary { cursor: pointer; font-weight: 600; font-size: 0.9rem; }
+  pre { white-space: pre-wrap; word-break: break-word; font-size: 0.82rem; background: #f5f5f5; padding: 10px; border-radius: 6px; margin-top: 10px; }
+  .answer-box { background: white; border: 1px solid var(--border); border-left: 4px solid var(--blue); border-radius: 6px; padding: 16px; white-space: pre-wrap; }
+  .error-box { background: #fdecea; border: 1px solid #f5c6c3; color: var(--red); border-radius: 6px; padding: 12px 16px; margin-top: 14px; }
+  .method-tag { display: inline-block; background: var(--blue-light); color: var(--blue); font-size: 0.78rem; padding: 3px 10px; border-radius: 12px; margin-bottom: 10px; }
+</style>
+</head>
+<body>
+  <h1>SovNode Web — slice mínimo</h1>
+  <p class="subtitle">Preguntá algo sobre tu propio código. Se recupera solo el fragmento relevante (RAG híbrido: lookup léxico exacto + semántico) en vez de mandar el archivo entero — el mismo mecanismo validado en <code>benchmark_rag_savings.py</code>.</p>
+
+  <div id="status" class="loading">Indexando tu código local...</div>
+
+  <label for="provider">Proveedor (BYOK — tu propia API key)</label>
+  <select id="provider" onchange="updateKeyPlaceholder()" style="width:100%;padding:10px;border:1px solid #ddd;border-radius:6px;font-size:0.95rem;margin-bottom:14px;">
+    <option value="anthropic">Anthropic (Claude)</option>
+    <option value="gemini">Google (Gemini)</option>
+  </select>
+
+  <label for="apikey">API key (opcional)</label>
+  <input type="password" id="apikey" placeholder="sk-ant-... (se usa solo para esta consulta, nunca se guarda)">
+  <p class="hint">Si la dejás vacía, igual vas a ver qué contexto se recuperaría y cuánto se ahorraría — solo no vas a obtener una respuesta real del modelo.</p>
+
+  <label for="question">Tu pregunta sobre el código</label>
+  <textarea id="question" placeholder="Ej: ¿por qué file_op_stub_guard_inloop trunca la respuesta?"></textarea>
+
+  <button id="askBtn" onclick="ask()">Preguntar</button>
+
+  <div id="result"></div>
+
+<script>
+function updateKeyPlaceholder() {
+  const provider = document.getElementById('provider').value;
+  const el = document.getElementById('apikey');
+  el.placeholder = provider === 'gemini'
+    ? 'AIza... (tu API key de Gemini, se usa solo para esta consulta)'
+    : 'sk-ant-... (se usa solo para esta consulta, nunca se guarda)';
+}
+
+async function refreshStatus() {
+  try {
+    const r = await fetch('/api/status');
+    const s = await r.json();
+    const el = document.getElementById('status');
+    if (s.ready) {
+      el.className = 'ready';
+      el.textContent = `Listo: ${s.n_files} archivos indexados, ${s.n_chunks} fragmentos. Embeddings: ${s.embedding_mode}.`;
+    } else {
+      el.textContent = 'Indexando tu código local...';
+      setTimeout(refreshStatus, 1500);
+    }
+  } catch (e) {
+    document.getElementById('status').textContent = 'No se pudo conectar al backend.';
+  }
+}
+refreshStatus();
+
+async function ask() {
+  const btn = document.getElementById('askBtn');
+  const question = document.getElementById('question').value.trim();
+  const apiKey = document.getElementById('apikey').value.trim();
+  const resultDiv = document.getElementById('result');
+  if (!question) { alert('Escribí una pregunta.'); return; }
+
+  btn.disabled = true; btn.textContent = 'Pensando...';
+  resultDiv.style.display = 'block';
+  resultDiv.innerHTML = '<p>Consultando...</p>';
+
+  try {
+    const provider = document.getElementById('provider').value;
+    const r = await fetch('/api/ask', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({question, api_key: apiKey || null, provider})
+    });
+    const d = await r.json();
+
+    if (d.error && !d.context) {
+      resultDiv.innerHTML = `<div class="error-box">${d.error}</div>`;
+      return;
+    }
+
+    const barPct = Math.min(100, (d.context_tokens / d.baseline_tokens) * 100);
+    let html = `<span class="method-tag">método: ${d.method}</span>`;
+    html += `<div class="metric-row">
+      <div class="metric"><div class="value">${d.context_tokens.toLocaleString()}</div><div class="label">tokens totales mandados (contexto + instrucciones + pregunta)</div></div>
+      <div class="metric"><div class="value">${d.baseline_tokens.toLocaleString()}</div><div class="label">tokens si pegabas todo (${d.n_files_indexed} archivos) + lo mismo de arriba</div></div>
+      <div class="metric savings"><div class="value">${d.savings_pct}%</div><div class="label">ahorro real</div></div>
+    </div>`;
+    html += `<p class="hint" style="margin-top:-8px;">De esos ${d.context_tokens.toLocaleString()}, ${d.context_only_tokens.toLocaleString()} son el fragmento de código en sí — el resto son instrucciones y tu pregunta.</p>`;
+    html += `<div class="bar-wrap"><div class="bar" style="width:${barPct}%"></div></div>`;
+
+    if (d.answer) {
+      html += `<div class="answer-box">${d.answer.replace(/</g,'&lt;')}</div>`;
+      if (d.real_usage) {
+        html += `<p class="hint" style="margin-top:8px;">Uso real reportado por la API: ${d.real_usage.input_tokens} tokens de entrada, ${d.real_usage.output_tokens} de salida.</p>`;
+      }
+    } else if (!apiKey) {
+      html += `<p class="hint">No pusiste API key, así que esto es solo el contexto que se mandaría — sin respuesta real.</p>`;
+    }
+
+    if (d.error) {
+      html += `<div class="error-box">${d.error}</div>`;
+    }
+
+    html += `<details><summary>Ver el contexto recuperado (${d.context.length.toLocaleString()} caracteres)</summary><pre>${d.context.replace(/</g,'&lt;')}</pre></details>`;
+
+    resultDiv.innerHTML = html;
+  } catch (e) {
+    resultDiv.innerHTML = `<div class="error-box">Error de conexión: ${e}</div>`;
+  } finally {
+    btn.disabled = false; btn.textContent = 'Preguntar';
+  }
+}
+</script>
+</body>
+</html>

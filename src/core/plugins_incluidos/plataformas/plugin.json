@@ -1,0 +1,15 @@
+{
+ "id": "plataformas",
+ "nombre": "Kit de plataformas",
+ "tipo": "kit",
+ "version": "1.0",
+ "autor": "SovNode",
+ "descripcion": "Juegos de plataformas con tus sprites: física, colisiones, escala y niveles ya resueltos; el modelo solo escribe el nivel.",
+ "gestionado_por": "orquestador",
+ "palabras": [
+  "plataform",
+  "mario",
+  "sonic"
+ ],
+ "archivos": []
+}

@@ -1,0 +1,288 @@
+I want a checkers game in pygame, 2 players on one keyboard, score and game over screen
+arma un arkanoid porfa
+arma un cubo de rubik 3d que gire
+arma un inventario para mi tienda con tkinter, tema claro, guardar en json y busqueda
+arma un inventario para mi tienda para consola, con menu de opciones y validacion de datos
+arma un juego de bolos
+arma un juego de bolos en html, estilo pixel art, contra la computadora, con 3 niveles
+arma un juego de carros con pygame, 2 jugadores en el mismo teclado, puntaje y pantalla de game over
+arma un juego de futbol
+arma un lector de csv
+arma un modelo 3d de un avion a pantalla completa, colores neon y que se mueva sola
+arma un portafolio de fotografo en una sola pagina, colores pastel, secciones de servicios, horarios y mapa
+arma una app de habitos
+arma una landing de un curso online
+arma una landing de un curso online estilo minimalista, con modo oscuro, testimonios de ejemplo y boton de whatsapp
+arma una pagina con fuegos artificiales que se pueda girar con el mouse y con buena iluminacion
+arma una pagina con un gato 3d que se pueda girar con el mouse y con buena iluminacion
+arma una pagina de una floristeria estilo minimalista, con modo oscuro, testimonios de ejemplo y boton de whatsapp
+arma una pagina de una veterinaria
+arma una pagina para un gimnasio
+arma una pagina para un gimnasio en una sola pagina, colores pastel, secciones de servicios, horarios y mapa
+arma una pagina para una escuela de idiomas
+arma una simulacion de un pendulo doble a pantalla completa, colores neon y que se mueva sola
+arma una simulacion de un pendulo doble que se pueda girar con el mouse y con buena iluminacion
+build a currency converter
+build a fireworks page
+build a fishing game
+build a habit tracker
+build a memory card game
+build a pomodoro timer with tkinter, light theme, saves to json and has search
+build a portfolio for a photographer
+build a portfolio for a photographer please
+build a racing game
+build a space shooter game in pygame, 2 players on one keyboard, score and game over screen
+build a tower defense game please
+build a trivia game
+code a 3d dragon page fullscreen with neon colors
+code a breakout game
+code a canvas wave animation
+code a checkers game
+code a currency converter
+code a fireworks page fullscreen with neon colors
+code a fishing game
+code a habit tracker
+code a landing page for a gym
+code a landing page for a gym one page, pastel colors, services, opening hours and map
+code a memory card game single player in the browser, arrow keys, 3 levels and a high score
+code a page for a dental clinic
+code a pomodoro timer
+code a realistic 3d car
+code a realistic 3d car that you can rotate with the mouse, nice lighting
+code a spinning rubik cube in 3d
+code a spinning rubik cube in 3d fullscreen with neon colors
+code a spinning rubik cube in 3d that you can rotate with the mouse, nice lighting
+code a tower defense game
+code an online store for sneakers
+construye un conversor de monedas para consola, con menu de opciones y validacion de datos
+construye un cubo de rubik 3d que gire a pantalla completa, colores neon y que se mueva sola
+construye un generador de contrasenas para consola, con menu de opciones y validacion de datos
+construye un juego de carros
+construye un juego de golf en una pagina web, controles con flechas, dificultad que sube con el tiempo
+construye un juego de laberinto
+construye un juego de laberinto porfa
+construye un juego de pesca para un jugador, con vidas, puntaje alto guardado y sonidos
+construye un juego de trivia para un jugador, con vidas, puntaje alto guardado y sonidos
+construye un portafolio de fotografo
+construye un space invaders en una pagina web, controles con flechas, dificultad que sube con el tiempo
+construye una app de notas con tkinter, tema claro, guardar en json y busqueda
+construye una calculadora de imc para consola, con menu de opciones y validacion de datos
+construye una pagina con fuegos artificiales
+construye una pagina con un gato 3d
+construye una pagina de bienes raices
+construye una pagina de bienes raices porfa
+construye una pagina de un hotel en la playa
+construye una pagina para mi barberia
+construye una pagina para un dentista oscura y moderna, con menu, galeria, precios y formulario de contacto
+construye una pagina para una agencia de viajes
+construye una tienda de zapatos
+crea un arkanoid con pygame, 2 jugadores en el mismo teclado, puntaje y pantalla de game over
+crea un auto 3d realista en una pagina
+crea un auto 3d realista en una pagina que se pueda girar con el mouse y con buena iluminacion
+crea un cubo de rubik 3d que gire que se pueda girar con el mouse y con buena iluminacion
+crea un generador de contrasenas
+crea un generador de contrasenas como pagina web, guarda en el navegador y exporta a csv
+crea un juego de cartas uno con pygame, 2 jugadores en el mismo teclado, puntaje y pantalla de game over
+crea un juego de damas para un jugador, con vidas, puntaje alto guardado y sonidos
+crea un juego de futbol
+crea un juego de memoria para un jugador, con vidas, puntaje alto guardado y sonidos
+crea un juego de naves en una pagina web, controles con flechas, dificultad que sube con el tiempo
+crea un juego de tanques en html, estilo pixel art, contra la computadora, con 3 niveles
+crea un traductor de unidades
+crea una agenda de contactos para consola, con menu de opciones y validacion de datos
+crea una animacion de estrellas fugaces porfa
+crea una animacion de olas en canvas
+crea una calculadora de imc con tkinter, tema claro, guardar en json y busqueda
+crea una pagina con fuegos artificiales
+crea una pagina de un taller mecanico
+crea una pagina de una floristeria
+crea una pagina para mi barberia en una sola pagina, colores pastel, secciones de servicios, horarios y mapa
+crea una pagina para un dentista
+crea una pagina para un gimnasio estilo minimalista, con modo oscuro, testimonios de ejemplo y boton de whatsapp
+crea una pagina para una escuela de idiomas oscura y moderna, con menu, galeria, precios y formulario de contacto
+crea una simulacion de gravedad con pelotas
+crea una simulacion de gravedad con pelotas a pantalla completa, colores neon y que se mueva sola
+crea una simulacion de un pendulo doble
+create a 3d dragon page
+create a 3d dragon page that you can rotate with the mouse, nice lighting
+create a breakout game in pygame, 2 players on one keyboard, score and game over screen
+create a canvas wave animation fullscreen with neon colors
+create a checkers game
+create a fireworks page
+create a fishing game in pygame, 2 players on one keyboard, score and game over screen
+create a habit tracker as a web page that saves in the browser and exports to csv
+create a habit tracker with tkinter, light theme, saves to json and has search
+create a landing page for a gym please
+create a notes app as a web page that saves in the browser and exports to csv
+create a password generator
+create a portfolio for a photographer dark modern style with menu, gallery, pricing and contact form
+create a realistic 3d car please
+create a space shooter game
+create a space shooter game single player in the browser, arrow keys, 3 levels and a high score
+create a tower defense game single player in the browser, arrow keys, 3 levels and a high score
+create a trivia game
+create a trivia game in pygame, 2 players on one keyboard, score and game over screen
+create a trivia game please
+create an expense tracker with tkinter, light theme, saves to json and has search
+create an online store for sneakers
+create an online store for sneakers one page, pastel colors, services, opening hours and map
+disena un arkanoid para un jugador, con vidas, puntaje alto guardado y sonidos
+disena un juego de pesca
+disena un juego de pesca en una pagina web, controles con flechas, dificultad que sube con el tiempo
+disena un juego de tanques
+disena un juego de tenis con pygame, 2 jugadores en el mismo teclado, puntaje y pantalla de game over
+disena un juego de zombies
+disena un juego de zombies con pygame, 2 jugadores en el mismo teclado, puntaje y pantalla de game over
+disena un juego de zombies en html, estilo pixel art, contra la computadora, con 3 niveles
+disena un modelo 3d de un avion
+disena un modelo 3d de un avion que se pueda girar con el mouse y con buena iluminacion
+disena un sitio para una panaderia
+disena una agenda de contactos
+disena una animacion de estrellas fugaces a pantalla completa, colores neon y que se mueva sola
+disena una pagina de un taller mecanico estilo minimalista, con modo oscuro, testimonios de ejemplo y boton de whatsapp
+disena una pagina de una floristeria con carrito, filtros por categoria y pagina de producto
+disena una pagina de una veterinaria con carrito, filtros por categoria y pagina de producto
+disena una pagina para mi banda de rock con carrito, filtros por categoria y pagina de producto
+disena una pagina para mi banda de rock en una sola pagina, colores pastel, secciones de servicios, horarios y mapa
+disena una pagina para un dentista porfa
+genera un cronometro
+genera un gestor de contrasenas
+genera un inventario para mi tienda
+genera un juego de dados con pygame, 2 jugadores en el mismo teclado, puntaje y pantalla de game over
+genera un juego de damas con pygame, 2 jugadores en el mismo teclado, puntaje y pantalla de game over
+genera un juego de futbol en html, estilo pixel art, contra la computadora, con 3 niveles
+genera un juego de golf porfa
+genera un juego de laberinto para un jugador, con vidas, puntaje alto guardado y sonidos
+genera un juego de memoria porfa
+genera un juego de tenis para un jugador, con vidas, puntaje alto guardado y sonidos
+genera un runner infinito
+genera un space invaders
+genera una animacion de estrellas fugaces que se pueda girar con el mouse y con buena iluminacion
+genera una animacion de olas en canvas porfa
+genera una animacion de olas en canvas que se pueda girar con el mouse y con buena iluminacion
+genera una app de habitos
+genera una app de notas
+genera una app de presupuesto con tkinter, tema claro, guardar en json y busqueda
+genera una landing de un curso online en una sola pagina, colores pastel, secciones de servicios, horarios y mapa
+genera una pagina con un dragon en 3d que se pueda girar con el mouse y con buena iluminacion
+genera una pagina con un reloj digital animado
+genera una pagina de un hotel en la playa estilo minimalista, con modo oscuro, testimonios de ejemplo y boton de whatsapp
+genera una pagina para una agencia de viajes
+generate a currency converter as a web page that saves in the browser and exports to csv
+generate a habit tracker please
+generate a hotel website
+generate a hotel website dark modern style with menu, gallery, pricing and contact form
+generate a landing page for a gym dark modern style with menu, gallery, pricing and contact form
+generate a memory card game
+generate a memory card game in pygame, 2 players on one keyboard, score and game over screen
+generate a notes app
+generate a notes app with tkinter, light theme, saves to json and has search
+generate a page for a dental clinic
+generate a page for a dental clinic one page, pastel colors, services, opening hours and map
+generate a pomodoro timer as a web page that saves in the browser and exports to csv
+generate a portfolio for a photographer
+generate a portfolio for a photographer one page, pastel colors, services, opening hours and map
+generate a racing game
+generate a racing game single player in the browser, arrow keys, 3 levels and a high score
+generate a space shooter game please
+generate a spinning rubik cube in 3d
+generate a trivia game single player in the browser, arrow keys, 3 levels and a high score
+generate a website for my bakery
+generate an expense tracker
+haz un auto 3d realista en una pagina a pantalla completa, colores neon y que se mueva sola
+haz un conversor de monedas
+haz un cronometro con tkinter, tema claro, guardar en json y busqueda
+haz un gestor de contrasenas para consola, con menu de opciones y validacion de datos
+haz un juego de carros
+haz un juego de cartas uno
+haz un juego de dados para un jugador, con vidas, puntaje alto guardado y sonidos
+haz un juego de futbol en una pagina web, controles con flechas, dificultad que sube con el tiempo
+haz un juego de golf
+haz un juego de naves
+haz un portafolio de fotografo estilo minimalista, con modo oscuro, testimonios de ejemplo y boton de whatsapp
+haz un runner infinito con pygame, 2 jugadores en el mismo teclado, puntaje y pantalla de game over
+haz un space invaders porfa
+haz una agenda de contactos como pagina web, guarda en el navegador y exporta a csv
+haz una agenda de contactos porfa
+haz una animacion de olas en canvas
+haz una animacion de olas en canvas a pantalla completa, colores neon y que se mueva sola
+haz una app de notas
+haz una app de presupuesto para consola, con menu de opciones y validacion de datos
+haz una landing para una app de finanzas con carrito, filtros por categoria y pagina de producto
+haz una pagina con un reloj digital animado
+haz una pagina con un reloj digital animado a pantalla completa, colores neon y que se mueva sola
+haz una pagina de un taller mecanico
+haz una pagina de un taller mecanico con carrito, filtros por categoria y pagina de producto
+haz una pagina para una agencia de viajes estilo minimalista, con modo oscuro, testimonios de ejemplo y boton de whatsapp
+haz una pagina para una agencia de viajes porfa
+haz una pagina para una escuela de idiomas
+haz una simulacion de gravedad con pelotas que se pueda girar con el mouse y con buena iluminacion
+haz una simulacion de un pendulo doble
+hazme un arkanoid
+hazme un cronometro
+hazme un gestor de contrasenas
+hazme un gestor de contrasenas con tkinter, tema claro, guardar en json y busqueda
+hazme un juego de carros en una pagina web, controles con flechas, dificultad que sube con el tiempo
+hazme un juego de dados
+hazme un juego de damas
+hazme un juego de golf en html, estilo pixel art, contra la computadora, con 3 niveles
+hazme un juego de memoria
+hazme un juego de naves para un jugador, con vidas, puntaje alto guardado y sonidos
+hazme un juego de tanques
+hazme un juego de tanques para un jugador, con vidas, puntaje alto guardado y sonidos
+hazme un juego de tenis
+hazme un juego de trivia
+hazme un lector de csv como pagina web, guarda en el navegador y exporta a csv
+hazme un portafolio de fotografo porfa
+hazme un runner infinito en html, estilo pixel art, contra la computadora, con 3 niveles
+hazme un traductor de unidades con tkinter, tema claro, guardar en json y busqueda
+hazme una agenda de contactos
+hazme una animacion de estrellas fugaces
+hazme una app de presupuesto
+hazme una calculadora de imc
+hazme una landing para una app de finanzas
+hazme una pagina con un gato 3d
+hazme una pagina de bienes raices estilo minimalista, con modo oscuro, testimonios de ejemplo y boton de whatsapp
+hazme una pagina de un hotel en la playa oscura y moderna, con menu, galeria, precios y formulario de contacto
+hazme una pagina para una agencia de viajes con carrito, filtros por categoria y pagina de producto
+hazme una tienda de zapatos con carrito, filtros por categoria y pagina de producto
+make me a breakout game single player in the browser, arrow keys, 3 levels and a high score
+make me a canvas wave animation
+make me a fireworks page that you can rotate with the mouse, nice lighting
+make me a hotel website one page, pastel colors, services, opening hours and map
+make me a landing page for a gym
+make me a password generator
+make me a password generator as a web page that saves in the browser and exports to csv
+make me a password generator with tkinter, light theme, saves to json and has search
+make me a racing game in pygame, 2 players on one keyboard, score and game over screen
+make me a tower defense game in pygame, 2 players on one keyboard, score and game over screen
+make me a website for my bakery
+make me a website for my bakery one page, pastel colors, services, opening hours and map
+make me an expense tracker
+programa un arkanoid
+programa un conversor de monedas
+programa un generador de contrasenas
+programa un juego de cartas uno
+programa un juego de laberinto en una pagina web, controles con flechas, dificultad que sube con el tiempo
+programa un juego de memoria
+programa un juego de naves
+programa un juego de pesca
+programa un juego de trivia en una pagina web, controles con flechas, dificultad que sube con el tiempo
+programa un portafolio de fotografo
+programa un runner infinito
+programa un space invaders
+programa un space invaders para un jugador, con vidas, puntaje alto guardado y sonidos
+programa una app de habitos como pagina web, guarda en el navegador y exporta a csv
+programa una app de notas para consola, con menu de opciones y validacion de datos
+programa una app de presupuesto
+programa una landing para una app de finanzas estilo minimalista, con modo oscuro, testimonios de ejemplo y boton de whatsapp
+programa una pagina con fuegos artificiales a pantalla completa, colores neon y que se mueva sola
+programa una pagina con un dragon en 3d
+programa una pagina con un dragon en 3d a pantalla completa, colores neon y que se mueva sola
+programa una pagina de bienes raices
+programa una pagina de un hotel en la playa
+programa una pagina de una floristeria
+programa una pagina para mi banda de rock
+programa una pagina para un dentista
+programa una pagina para un gimnasio
+programa una tienda de zapatos en una sola pagina, colores pastel, secciones de servicios, horarios y mapa

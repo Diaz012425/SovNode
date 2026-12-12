@@ -1,0 +1,14 @@
+{
+ "id": "sprites",
+ "nombre": "Recorte de sprites",
+ "tipo": "kit",
+ "version": "1.0",
+ "autor": "SovNode",
+ "descripcion": "Recorta hojas de sprites con fondo liso en dibujos separados y se los da al juego que pides.",
+ "gestionado_por": "orquestador",
+ "palabras": [
+  "sprite",
+  "personaje"
+ ],
+ "archivos": []
+}

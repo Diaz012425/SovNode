@@ -1,0 +1,18 @@
+{
+ "id": "estilos-paginas",
+ "nombre": "Estilos de página",
+ "tipo": "kit",
+ "version": "2.0",
+ "autor": "SovNode + Hallmark (MIT)",
+ "descripcion": "50 temas de Hallmark (paleta, fuentes y forma) elegidos según el tema del pedido: una API, una cafetería, un gimnasio... Cada página nueva sale con un estilo distinto.",
+ "gestionado_por": "orquestador",
+ "palabras": [
+  "pagina",
+  "web",
+  "landing"
+ ],
+ "archivos": [],
+ "activo_por_defecto": false,
+ "nombre_en": "Page styles",
+ "descripcion_en": "50 Hallmark themes (palette, fonts and shape) picked by what the page is about: an API, a cafe, a gym... Each new page gets its own look."
+}

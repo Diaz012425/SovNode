@@ -1,0 +1,100 @@
+# SovNode .gitignore (10-dic-2026). Mismo criterio que preparar_github.py, pero aqui SI se versionan los scripts de prueba.
+# Respaldos y copias (el historial de versiones lo da Git)
+*.bak
+*.bak*
+*.pre_*
+*pre_patch*
+*.orig
+*.new
+*.tmp
+*.swp
+* - Copy*/
+_backups/
+_to_delete/
+_respaldo*/
+_patch_*/
+_deploy_*/
+sovnode_patch/
+# Entornos y compilados
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+build/
+dist/
+node_modules/
+.pytest_cache/
+.mypy_cache/
+.vscode/
+.idea/
+# Resultados, registros y datos del usuario
+logs/
+registros/
+req_dump/
+cloud_raw/
+capturas/
+*_out/
+Claude outputs/
+awesome-design-md/
+video_explicador/
+estado.json
+*.db
+*.db-*
+*.wal
+*.faiss
+*.meta.json
+*.log
+*.jsonl
+# Archivos pesados o empaquetados
+*.zip
+*.tgz
+*.tar
+*.gz
+*.exe
+*.mp4
+# Secretos (nunca)
+.env
+.env.*
+*.key
+*.pem
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# benchmark.py tiene una clave en texto plano: no se versiona (decision del usuario: no rotar, solo que no llegue a GitHub)
+benchmark.py
+
+# 12-dic: archivos basura y de ejemplo (no son codigo de SovNode)
+.fuse_hidden*
+.claude/
+# paginas y juegos de ejemplo generados al usar SovNode
+workspace/
+projecto/
+pong.py
+# salidas de pruebas y bancos (se rehacen al correrlos)
+t.html
+t.md
+tests_s3d_salida.html
+tests_caballito_prompt.txt
+bench_seguimiento_resultado.json
+s3d.png
+destilar_aclaraciones/_prueba_*.html
+*.pkl
+# proyecto grande generado por generar_proyecto_grande.py (se queda el original: biblioteca y tienda)
+bench_mapa_proyectos/biblioteca_grande/
+# sprites de ejemplo (se queda hoja.png, que usa test_sprites_chat.py)
+sprites_prueba/*
+!sprites_prueba/hoja.png
+# prototipo de efectos: solo la version vigente (v07) y sus pruebas
+efx_prototipo/*.png
+efx_prototipo/demo*.html
+efx_prototipo/efx.js
+efx_prototipo/efx_v0[2-6].js
+efx_prototipo/efx_criterio.py
+efx_prototipo/efx_criterio_v0[36].py
+efx_prototipo/test_efx_criterio.py
+efx_prototipo/test_efx_criterio_v0[36].py
+# documentos que se generan desde el .md o copias viejas
+SOVNODE_ESTADO_COMPLETO.docx
+SOVNODE_ESTADO_para_Gemini.md

@@ -1,0 +1,9 @@
+:root { --fondo: #f6f4ef; --texto: #1d1b2e; --acento: #e4572e; }
+body { margin: 0; font-family: system-ui, sans-serif; background: var(--fondo); color: var(--texto); }
+header { display: flex; gap: 12px; align-items: center; padding: 16px 24px; }
+#lista { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 16px; padding: 24px; }
+.tarjeta { background: #fff; border-radius: 12px; padding: 16px; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06); }
+.tarjeta button { background: var(--acento); color: #fff; border: 0; border-radius: 8px; padding: 8px 12px; cursor: pointer; }
+.precio { font-weight: 700; }
+#carrito { padding: 0 24px 24px; }
+.total { font-size: 1.2rem; font-weight: 800; }
