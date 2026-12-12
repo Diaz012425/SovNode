@@ -1,4 +1,4 @@
-import os as _os, sys as _sys; _RAIZ = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))); _os.chdir(_RAIZ); _sys.path.insert(0, _RAIZ)  # la prueba vive en tests/ pero corre desde la raiz del proyecto
+import os as _os, sys as _sys; _RAIZ = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))); _os.chdir(_RAIZ); _sys.path.insert(0, _RAIZ); _sys.path.insert(0, _os.path.join(_RAIZ, "benchmarks"))  # la prueba vive en tests/ pero corre desde la raiz del proyecto
 """Prueba offline ($0) de los OJOS (captura + 1 llamada con imagen). python test_ojos.py"""
 import os, sys, types, pathlib, tempfile, json
 sys.path[:0] = ["src", "src/core", "src/tools"]

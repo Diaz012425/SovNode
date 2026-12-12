@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-import os as _os, sys as _sys; _RAIZ = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))); _os.chdir(_RAIZ); _sys.path.insert(0, _RAIZ)  # la prueba vive en tests/ pero corre desde la raiz del proyecto
+import os as _os, sys as _sys; _RAIZ = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))); _os.chdir(_RAIZ); _sys.path.insert(0, _RAIZ); _sys.path.insert(0, _os.path.join(_RAIZ, "benchmarks"))  # la prueba vive en tests/ pero corre desde la raiz del proyecto
 """compuerta nivel 1: reglas, modos (apagada / observar / activa), registro y resumen. No hace llamadas de pago."""
 import os, sys, tempfile
 R = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

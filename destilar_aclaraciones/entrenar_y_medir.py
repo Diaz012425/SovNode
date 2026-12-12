@@ -5,7 +5,7 @@ Uso:  python entrenar_y_medir.py            (necesita: pip install scikit-learn)
       python entrenar_y_medir.py --simular  (SOLO para probar el script sin etiquetas reales: usa las reglas como profesor falso)"""
 import os, sys, json, time, pickle
 AQUI = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.dirname(AQUI)); sys.path.insert(0, os.path.join(os.path.dirname(AQUI), "src", "core"))
+sys.path.insert(0, os.path.dirname(AQUI)); sys.path.insert(0, os.path.join(os.path.dirname(AQUI), "benchmarks")); sys.path.insert(0, os.path.join(os.path.dirname(AQUI), "src", "core"))
 try:
     import numpy as np
     from sklearn.feature_extraction.text import TfidfVectorizer

@@ -1,4 +1,4 @@
-import os as _os, sys as _sys; _RAIZ = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))); _os.chdir(_RAIZ); _sys.path.insert(0, _RAIZ)  # la prueba vive en tests/ pero corre desde la raiz del proyecto
+import os as _os, sys as _sys; _RAIZ = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))); _os.chdir(_RAIZ); _sys.path.insert(0, _RAIZ); _sys.path.insert(0, _os.path.join(_RAIZ, "benchmarks"))  # la prueba vive en tests/ pero corre desde la raiz del proyecto
 import os
 """Prueba offline ($0) de la caja de herramientas S3D (insercion, prompt, medidas). python test_s3d.py"""
 import sys, re

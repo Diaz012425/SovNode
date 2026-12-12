@@ -6,7 +6,7 @@ La clave: la misma que SovNode guarda (panel Motor), o la variable ANTHROPIC_API
 Se puede cortar y volver a correr: los pedidos ya etiquetados no se repiten (etiquetas_haiku.jsonl)."""
 import os, sys, json, time, urllib.request
 AQUI = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.dirname(AQUI)); sys.path.insert(0, os.path.join(os.path.dirname(AQUI), "src", "core"))
+sys.path.insert(0, os.path.dirname(AQUI)); sys.path.insert(0, os.path.join(os.path.dirname(AQUI), "benchmarks")); sys.path.insert(0, os.path.join(os.path.dirname(AQUI), "src", "core"))
 import aclaraciones as A
 import bench_aclaraciones as B
 

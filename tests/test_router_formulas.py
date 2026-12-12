@@ -1,4 +1,4 @@
-import os as _os, sys as _sys; _RAIZ = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))); _os.chdir(_RAIZ); _sys.path.insert(0, _RAIZ)  # la prueba vive en tests/ pero corre desde la raiz del proyecto
+import os as _os, sys as _sys; _RAIZ = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))); _os.chdir(_RAIZ); _sys.path.insert(0, _RAIZ); _sys.path.insert(0, _os.path.join(_RAIZ, "benchmarks"))  # la prueba vive en tests/ pero corre desde la raiz del proyecto
 """Prueba: un reporte de fallo de CODIGO no se confunde con 'descubrir una formula' (hallazgo de SWE-bench, 12-dic);
 y los pedidos reales de descubrir formulas siguen activando la señal."""
 import os, sys, json

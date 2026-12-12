@@ -1,4 +1,4 @@
-import os as _os, sys as _sys; _RAIZ = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))); _os.chdir(_RAIZ); _sys.path.insert(0, _RAIZ)  # la prueba vive en tests/ pero corre desde la raiz del proyecto
+import os as _os, sys as _sys; _RAIZ = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))); _os.chdir(_RAIZ); _sys.path.insert(0, _RAIZ); _sys.path.insert(0, _os.path.join(_RAIZ, "benchmarks"))  # la prueba vive en tests/ pero corre desde la raiz del proyecto
 # test_estilos_hallmark.py -- la biblioteca de estilos con los temas de Hallmark (5-dic-2026). Uso: python test_estilos_hallmark.py
 import os, re, sys
 os.environ["SOVNODE_ESTILOS"] = "1"

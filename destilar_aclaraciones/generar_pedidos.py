@@ -3,7 +3,7 @@ Solo se guardan los que pasan el filtro gratis de SovNode (aclaraciones.vale_lla
 Uso:  python generar_pedidos.py   -> escribe pedidos_nuevos.txt (uno por linea). Sin red, sin costo."""
 import os, sys, random
 AQUI = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.dirname(AQUI)); sys.path.insert(0, os.path.join(os.path.dirname(AQUI), "src", "core"))
+sys.path.insert(0, os.path.dirname(AQUI)); sys.path.insert(0, os.path.join(os.path.dirname(AQUI), "benchmarks")); sys.path.insert(0, os.path.join(os.path.dirname(AQUI), "src", "core"))
 import aclaraciones as A
 import bench_aclaraciones as B
 
