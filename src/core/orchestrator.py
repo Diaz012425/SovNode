@@ -1858,6 +1858,10 @@ class Orchestrator:
     MAX_SELF_CRITIQUE_ITERATIONS: int = 3
     MAX_SYNTAX_REPAIR_ATTEMPTS: int = 3
     MAX_AUTONOMOUS_TOOL_PASSES: int = 3
+    # 12-dic (SWE-bench): herramientas que SOLO leen. Si el modelo pide varias juntas y todas leen, se ejecutan todas.
+    _HERR_LECTURA = ("read_file", "list_dir", "git_grep", "grep", "search_code", "find_files")
+    # herramientas que no ayudan a cambiar el codigo del proyecto: en pedidos de codigo no gastan pasada de accion
+    _HERR_AJENAS_AL_CODIGO = ("system_telemetry", "web_search")
     # MEDIDO (2026-11-16, turno "mejora el gameplay en animaciones", $0.0756 sin editar nada):
     # con la lectura "mapa primero" el modelo gasta 3 pasadas LEYENDO (mapa + 2 rangos) y la 4a
     # queda forzada a "solo explicar", asi que nunca llegaba a editar. Las pasadas de solo
@@ -2447,6 +2451,25 @@ class Orchestrator:
             tool for tool in TOOLS_SCHEMA
             if self._tool_currently_enabled(tool.get("name"))
         ]
+
+    def _ordenar_herramientas(self, nombres: List[str]):
+        """12-dic (SWE-bench). El modelo a veces pide varias herramientas en la misma respuesta y SovNode ejecuta UNA por pasada
+        (mas extras solo si todas leen o todas son edit_file). Antes, en cualquier otra mezcla se ejecutaba la PRIMERA y las demas
+        se perdian sin avisar (p. ej. list_dir + edit_file: el modelo creia que habia editado). Ahora, si hay lecturas mezcladas
+        con otras herramientas, se ejecutan primero las LECTURAS y el resto se descarta CON aviso al modelo.
+        Devuelve (indice_principal, indices_extra, nombres_descartados)."""
+        n = len(nombres)
+        if n == 0:
+            return None, [], []
+        if n == 1:
+            return 0, [], []
+        lect = [i for i, x in enumerate(nombres) if x in self._HERR_LECTURA]
+        resto = [i for i in range(n) if i not in lect]
+        if not resto or all(x == "edit_file" for x in nombres):
+            return 0, list(range(1, n))[:3], []
+        if lect and os.environ.get("SOVNODE_MIXTO_LEER_PRIMERO", "1") != "0":
+            return lect[0], lect[1:4], [nombres[i] for i in resto]
+        return 0, [], [nombres[i] for i in range(1, n)]
 
     def _cloud_tools_schema_for_prompt(
         self, exclude_tools: Optional[Set[str]] = None,
@@ -5917,6 +5940,22 @@ class Orchestrator:
             # varios archivos se amplian los topes de pasadas (el tope de costo por turno sigue vigente).
             _max_total_passes = self.MAX_TOTAL_TOOL_PASSES + (6 if _multi_target_request else 0)
             _max_auto_passes = self.MAX_AUTONOMOUS_TOOL_PASSES + (2 if _multi_target_request else 0)
+            # 12-dic (SWE-bench): una edicion RECHAZADA (texto que no existe, o identico) gastaba una de las 3 pasadas y el
+            # turno se cerraba sin cambio. Cada rechazo da 1 pasada extra para corregirla (maximo 2 por turno; topes de costo vigentes).
+            _ediciones_rechazadas = 0
+            # 12-dic (SWE-bench): "[YA LEISTE SUFICIENTE]" contaba list_dir como lectura y empujaba a editar sin haber visto
+            # nunca el contenido de un archivo. Ahora exige al menos 1 read_file con contenido real.
+            _lecturas_con_contenido = 0
+            _lecturas_automaticas = 0   # 12-dic: ver "[BUCLE] lectura automatica" mas abajo
+            # 12-dic (SWE-bench): system_telemetry y web_search gastaban pasadas de accion en pedidos de codigo (16 llamadas de
+            # telemetria en 8 tareas; 5 de esas 8 terminaron sin cambio). En esos pedidos no cuentan (max 2) y su resultado
+            # le recuerda al modelo usar git_grep/read_file.
+            _pasadas_ajenas = 0
+            _pedido_de_codigo = bool(
+                self._workspace_tools_are_enabled()
+                and os.environ.get("SOVNODE_AJENAS_GRATIS", "1") != "0"
+                and not re.search(r"\b(cpu|ram|gpu|telemetr\w*|uso de memoria|memory usage|disk usage|internet|busca(?:r)? en google|search (?:on )?google|noticias|news|busca(?:r)? en (?:la )?(?:web|internet))\b", user_input or "", re.I)
+            )
             # BLINDAJE (2026-09-18, patch_orchestrator61 -- ver el docstring
             # completo más abajo, junto a donde se asigna): ruta del último
             # archivo NUEVO escrito con éxito por este mismo turno -- para
@@ -5937,9 +5976,11 @@ class Orchestrator:
                             yield PipelineEvent(EventType.LOG, "[COMPUERTA] %d pasos del bucle cortados por el limite de salida en este turno; "
                                                 "la regla C pararia aqui (solo observa, se sigue igual)" % _cortes_bucle)
                 tool_name = tool_call.get("tool", "?")
-                if tool_name in ("read_file", "list_dir"):
+                if tool_name in ("read_file", "list_dir", "git_grep", "grep", "search_code", "find_files"):   # 12-dic: buscar tambien es leer
                     _readonly_passes += 1
-                _eff_tool_pass = tool_pass - min(_readonly_passes, self.MAX_FREE_READ_PASSES)
+                if tool_name in self._HERR_AJENAS_AL_CODIGO and _pedido_de_codigo:
+                    _pasadas_ajenas += 1
+                _eff_tool_pass = tool_pass - min(_readonly_passes, self.MAX_FREE_READ_PASSES) - (min(_pasadas_ajenas, 2) if _pedido_de_codigo else 0)
                 _spent_now = _turn_spent()
                 if _spent_now >= self.TURN_COST_WARN_USD and not _turn_cost_flags["warned"]:
                     _turn_cost_flags["warned"] = True
@@ -6021,6 +6062,20 @@ class Orchestrator:
                     tool_result = self.execute_tool_from_call(
                         tool_call, lang=effective_lang, log_cb=log_cb,
                     )
+                if tool_name in self._HERR_AJENAS_AL_CODIGO and _pedido_de_codigo:
+                    tool_result = (
+                        f"{tool_result}\n\n[NOTA DE SOVNODE] {tool_name} no ayuda a cambiar el codigo de este proyecto. Para avanzar: "
+                        "git_grep para ubicar el codigo, read_file para leerlo y despues edit_file con el texto exacto."
+                    )
+                if tool_name == "read_file" and not re.search(r"\[SANDBOX[^\]]*ERROR\]|no existe|not found|does not exist", str(tool_result)[:300], re.I):
+                    _lecturas_con_contenido += 1
+                if (tool_name == "edit_file" and "[SANDBOX WRITE ERROR]" in str(tool_result)
+                        and _ediciones_rechazadas < int(os.environ.get("SOVNODE_PASADAS_POR_RECHAZO", "2") or 0)):
+                    _ediciones_rechazadas += 1
+                    _max_auto_passes += 1
+                    _max_total_passes += 1
+                    yield PipelineEvent(EventType.LOG, "[BUCLE] edicion rechazada: 1 pasada extra para corregirla (%d de %s)"
+                                        % (_ediciones_rechazadas, os.environ.get("SOVNODE_PASADAS_POR_RECHAZO", "2")))
                 with contextlib.suppress(Exception):      # pila de "deshacer": version del archivo ANTES de cada edicion exitosa
                     _pe = getattr(self, "_pre_edit_snap", None)
                     if _pe and _pe[1] is not None and re.search(r"exitosamente|successfully", str(tool_result), re.I):
@@ -6091,8 +6146,10 @@ class Orchestrator:
                 # el carril de proyecto devuelve el 1er write_file y guarda los demas archivos aqui, pero este bloque
                 # solo ejecutaba lecturas/ediciones extra y DESCARTABA las escrituras -> estilos.css y script.js nunca
                 # se escribian (y el resumen decia que si). Ahora las escrituras extra de la misma respuesta tambien se aplican.
+                _descartadas = list(getattr(self, "_claude_herramientas_descartadas", []) or [])
+                self._claude_herramientas_descartadas = []
                 if (
-                    _extras and tool_name in ("read_file", "list_dir", "edit_file", "write_file")
+                    _extras and tool_name in ("edit_file", "write_file") + tuple(self._HERR_LECTURA)
                     and os.environ.get("SOVNODE_PARALLEL_READS", "1") != "0"
                 ):
                     _n_extra = 0
@@ -6101,7 +6158,7 @@ class Orchestrator:
                             _exn = self.normalize_tool_call(_ex)
                         except Exception:
                             _exn = None
-                        _okset = ("edit_file",) if tool_name == "edit_file" else ("write_file",) if tool_name == "write_file" else ("read_file", "list_dir")
+                        _okset = ("edit_file",) if tool_name == "edit_file" else ("write_file",) if tool_name == "write_file" else tuple(self._HERR_LECTURA)
                         if not _exn or _exn.get("tool") not in _okset:
                             continue
                         yield PipelineEvent(
@@ -6127,6 +6184,14 @@ class Orchestrator:
                              f"[MEDIDA] {_n_extra} lectura(s) adicional(es) ejecutada(s) en la misma pasada "
                              "(el modelo las pidio juntas; se evita una llamada extra)."),
                         )
+
+                if _descartadas:   # 12-dic: el modelo debe saber que esas llamadas NO se ejecutaron
+                    tool_result = (
+                        f"{tool_result}\n\n[AVISO DE SOVNODE] En tu respuesta anterior tambien pediste: {', '.join(_descartadas)}. "
+                        "Eso NO se ejecuto (SovNode ejecuta primero las lecturas). Revisa lo que acabas de leer y, si todavia hace "
+                        "falta, vuelve a pedir esa llamada con el texto EXACTO del archivo."
+                    )
+                    yield PipelineEvent(EventType.LOG, "[BUCLE] herramientas descartadas (se ejecutaron primero las lecturas, el modelo fue avisado): " + ", ".join(_descartadas))
 
                 if tool_name == "edit_file" and os.environ.get("SOVNODE_RENAME_CHECK", "1") != "0":
                     try:
@@ -6700,7 +6765,8 @@ class Orchestrator:
                     import local_edit as _LE2
                     if (
                         os.environ.get("SOVNODE_EDIT_NUDGE", "1") != "0"
-                        and _readonly_passes >= 2
+                        and _readonly_passes >= 3   # 12-dic: con 2 el aviso llegaba antes de ver el bloque exacto y el modelo se rendia
+                        and _lecturas_con_contenido >= 1
                         and not _last_file_op_confirmation
                         and not is_last_allowed_pass
                         and not _is_penultimate_unresolved_modify_pass
@@ -7387,6 +7453,30 @@ class Orchestrator:
                 next_tool_call = (
                     None if is_last_allowed_pass else self.extract_tool_call(explanation_or_next)
                 )
+                # 12-dic (SWE-bench, 6 de 11 tareas sin cambio): el modelo hacia una edicion de PRUEBA sin haber leido
+                # ('zzzz_no_match_zzzz' o texto identico), la herramienta la rechazaba, y en la pasada siguiente el modelo
+                # respondia solo con texto -> el turno cerraba con "No pude cambiar...". Si quedan pasadas y todavia no hubo
+                # ninguna edicion real, SovNode lee ese archivo por el modelo (1 vez por turno) y el bucle sigue.
+                if (
+                    next_tool_call is None
+                    and not is_last_allowed_pass
+                    and not _last_file_op_confirmation
+                    and tool_name == "edit_file"
+                    and "[SANDBOX WRITE ERROR]" in str(tool_result)
+                    and _lecturas_automaticas < 1
+                    and os.environ.get("SOVNODE_AUTOLEER", "1") != "0"
+                    and not cancelled()
+                ):
+                    with contextlib.suppress(Exception):
+                        _pp_auto = str((tool_call.get("parameters", {}) or {}).get("path") or "")
+                        if _pp_auto and self._sandbox_file_exists(_pp_auto):
+                            next_tool_call = {"tool": "read_file", "parameters": {"path": _pp_auto}}
+                            _lecturas_automaticas += 1
+                            yield PipelineEvent(
+                                EventType.LOG,
+                                "[BUCLE] lectura automatica: la edicion de %s fue rechazada y el modelo iba a rendirse sin "
+                                "haberlo leido; SovNode lo lee y el turno sigue" % _pp_auto,
+                            )
                 # BLINDAJE (2026-09-17, patch_orchestrator49 -- mismo
                 # mecanismo que el bloque equivalente ANTES de este bucle
                 # (más arriba, ver `_continue_truncated_file_write_locally`),
@@ -7879,8 +7969,17 @@ class Orchestrator:
                         ),
                     )
                     is_en = effective_lang == "English"
+                    # 12-dic (SWE-bench): el aviso decia SIEMPRE "error de sintaxis", aunque el rechazo fuera otro (texto que no
+                    # existe, edicion identica...). Ahora dice el motivo real que devolvio la herramienta.
+                    _motivo_real = re.sub(r"\s+", " ", str(tool_result).split("[SANDBOX WRITE ERROR]:", 1)[-1]).strip()
+                    _motivo_real = re.split(r"(?<=[.!?])\s", _motivo_real, maxsplit=1)[0][:220]
+                    _es_sintaxis = bool(re.search(r"sintaxis|syntax", _motivo_real, re.I))
                     raw_response = (
                         (
+                            f"I couldn't change `{_fwp}` — the edit was rejected ({_motivo_real}), so the file was NOT "
+                            "modified (it's exactly as it was before this message). Could you try again, maybe with more "
+                            "specific details about what's wrong?"
+                            if (_fwp and not _es_sintaxis) else
                             f"I couldn't fix `{_fwp}` — my correction attempt still had "
                             "a syntax error, so the file was NOT modified (it's exactly "
                             "as it was before this message). Could you try again, maybe "
@@ -7891,6 +7990,10 @@ class Orchestrator:
                             "again, maybe with more specific details about what's wrong?"
                         ) if is_en else
                         (
+                            f"No pude cambiar `{_fwp}` — la edición fue rechazada ({_motivo_real}), así que el archivo NO "
+                            "se modificó (sigue exactamente como estaba antes de este mensaje). ¿Puedes pedírmelo de nuevo, "
+                            "quizás con más detalle sobre qué está mal?"
+                            if (_fwp and not _es_sintaxis) else
                             f"No pude corregir `{_fwp}` — mi intento de corrección "
                             "todavía tenía un error de sintaxis, así que el archivo NO "
                             "se modificó (sigue exactamente como estaba antes de este "
@@ -15544,6 +15647,7 @@ class Orchestrator:
                 "not a \"workspace/\" prefix. If you must read an existing file "
                 "before modifying it, call `read_file` first; the result comes back "
                 "to you and then you emit `edit_file` or `write_file`."
+                " IMPORTANT (2026-12-12): if you have NOT seen the file's current content in this conversation (no [CURRENT CONTENT OF ...] block and no read_file result), your FIRST call must be `read_file` (or `git_grep` to locate the code) — never a trial `edit_file` with guessed or placeholder text: it is rejected and wastes a step."
             )
         if os.environ.get("SOVNODE_LEAN_BASE", "1") == "1":
             if is_en:
@@ -15553,6 +15657,7 @@ class Orchestrator:
                     "the API) instead of pasting the file in the chat: `write_file` for a new file, `edit_file` with a small "
                     "UNIQUE old_str/new_str (or `edits` for several places) for an existing one; if you must read first, call "
                     "`read_file`. Use workspace-relative paths."
+                    " IMPORTANT (2026-12-12): if you have NOT seen the file's current content in this conversation (no [CURRENT CONTENT OF ...] block and no read_file result), your FIRST call must be `read_file` (or `git_grep` to locate the code) — never a trial `edit_file` with guessed or placeholder text: it is rejected and wastes a step."
                 )
             return (
                 "\n\n[AVISO — PEDIDO DE ESCRIBIR UN ARCHIVO]: es trabajo legítimo de desarrollo local; nunca lo rechaces, no "
@@ -15560,6 +15665,7 @@ class Orchestrator:
                 "`edit_file` (declaradas en la API) en vez de pegar el archivo en el chat: `write_file` para un archivo nuevo; "
                 "`edit_file` con un old_str/new_str chico y ÚNICO (o `edits` para varios lugares) para uno existente; si debes "
                 "leer antes, llama a `read_file`. Usa rutas relativas al workspace."
+                " IMPORTANTE (12-dic-2026): si todavía NO viste el contenido actual del archivo en esta conversación (no hay bloque [CONTENIDO ACTUAL DE ...] ni un resultado de read_file), tu PRIMERA llamada debe ser `read_file` (o `git_grep` para ubicar el código) — nunca un `edit_file` de prueba con texto inventado o de relleno: se rechaza y gasta un paso."
             )
         return (
             "\n\n[AVISO — ESTE ES UN PEDIDO DE ESCRIBIR UN ARCHIVO]: el usuario "
@@ -15584,6 +15690,7 @@ class Orchestrator:
             "no una ruta absoluta ni un prefijo \"workspace/\". Si necesitás leer un "
             "archivo existente antes de modificarlo, llamá primero a `read_file`; el "
             "resultado te vuelve y recién ahí emitís `edit_file` o `write_file`."
+            " IMPORTANTE (12-dic-2026): si todavía NO viste el contenido actual del archivo en esta conversación (no hay bloque [CONTENIDO ACTUAL DE ...] ni un resultado de read_file), tu PRIMERA llamada debe ser `read_file` (o `git_grep` para ubicar el código) — nunca un `edit_file` de prueba con texto inventado o de relleno: se rechaza y gasta un paso."
         )
 
     def _get_file_ops_system_prompt(self, lang: str) -> str:
@@ -18007,7 +18114,7 @@ class Orchestrator:
                             _cands.append((_r, os.path.getmtime(os.path.join(root, _r))))
                         except OSError:
                             pass
-                _tg = PL.objetivo_edicion(user_input, _cands)
+                _tg = PL.objetivo_edicion(user_input, _cands, proyecto_grande=len(existentes) > 400)   # 12-dic: en proyectos grandes no adivina
                 if _tg:
                     PL.traza("carril de EDICION: objetivo %s" % _tg)
                     _r_edit = self._edit_lane(user_input + _adjuntos, effective_lang, active_model, log_cb, turn_id, _tg, root)
@@ -21691,22 +21798,23 @@ class Orchestrator:
             raw_text = "".join(
                 b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"
             )
-            for _b in blocks:
-                if isinstance(_b, dict) and _b.get("type") == "tool_use":
-                    _synth_call = {"tool": _b.get("name"), "parameters": _b.get("input") or {}}
-                    raw_text += (
-                        ("\n\n" if raw_text.strip() else "")
-                        + "```json\n" + json.dumps(_synth_call, ensure_ascii=False) + "\n```"
-                    )
-                    break
+            self._claude_herramientas_descartadas = []
             try:
                 _tus = [b for b in blocks if isinstance(b, dict) and b.get("type") == "tool_use"]
-                if len(_tus) > 1 and (all(b.get("name") in ("read_file", "list_dir") for b in _tus) or all(b.get("name") == "edit_file" for b in _tus)):
-                    self._claude_extra_tool_calls = [
-                        {"tool": b.get("name"), "parameters": b.get("input") or {}} for b in _tus[1:4]
-                    ]
+                _ip, _iex, _desc = self._ordenar_herramientas([str(b.get("name")) for b in _tus])
             except Exception:
-                self._claude_extra_tool_calls = []
+                _tus, _ip, _iex, _desc = [b for b in blocks if isinstance(b, dict) and b.get("type") == "tool_use"], 0, [], []
+            if _tus and _ip is not None:
+                _b = _tus[_ip]
+                _synth_call = {"tool": _b.get("name"), "parameters": _b.get("input") or {}}
+                raw_text += (
+                    ("\n\n" if raw_text.strip() else "")
+                    + "```json\n" + json.dumps(_synth_call, ensure_ascii=False) + "\n```"
+                )
+            self._claude_extra_tool_calls = [
+                {"tool": _tus[_i].get("name"), "parameters": _tus[_i].get("input") or {}} for _i in _iex
+            ]
+            self._claude_herramientas_descartadas = list(_desc)
             clean_text = self._lexical_guard.sanitize(raw_text)
             usage = data.get("usage", {}) or {}
             in_tok = int(usage.get("input_tokens", 0) or 0)
@@ -22221,7 +22329,15 @@ class Orchestrator:
                 cloud=True,
             )
 
-        for _idx in sorted(_tool_blocks.keys()):
+        self._claude_herramientas_descartadas = []
+        _orden_tb = sorted(_tool_blocks.keys())
+        try:
+            _ip_s, _iex_s, _desc_s = self._ordenar_herramientas([str(_tool_blocks[_k]["name"]) for _k in _orden_tb])
+        except Exception:
+            _ip_s, _iex_s, _desc_s = 0, None, []
+        if _orden_tb and _ip_s:
+            _orden_tb = [_orden_tb[_ip_s]] + [_k for _j, _k in enumerate(_orden_tb) if _j != _ip_s]
+        for _idx in _orden_tb:
             _tb = _tool_blocks[_idx]
             _raw_json_fragment = "".join(_tb["parts"])
             _parsed_input = None
@@ -22258,9 +22374,12 @@ class Orchestrator:
             break
         try:
             _names = [(_i, _tool_blocks[_i]["name"]) for _i in sorted(_tool_blocks.keys())]
-            if len(_names) > 1 and (all(n in ("read_file", "list_dir") for _, n in _names) or all(n == "edit_file" for _, n in _names)):
+            _sel = [_names[_j] for _j in (_iex_s or [])] if _iex_s is not None else (
+                _names[1:4] if len(_names) > 1 and (all(n in ("read_file", "list_dir") for _, n in _names) or all(n == "edit_file" for _, n in _names)) else [])
+            self._claude_herramientas_descartadas = list(_desc_s or [])
+            if _sel:
                 _ex = []
-                for _i, _n in _names[1:4]:
+                for _i, _n in _sel:
                     _pj = None
                     with contextlib.suppress(Exception):
                         _pj = json.loads("".join(_tool_blocks[_i]["parts"]) or "{}")

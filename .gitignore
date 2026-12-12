@@ -98,3 +98,6 @@ efx_prototipo/test_efx_criterio_v0[36].py
 # documentos que se generan desde el .md o copias viejas
 SOVNODE_ESTADO_COMPLETO.docx
 SOVNODE_ESTADO_para_Gemini.md
+
+# 12-dic: documento interno de estado (sigue en la PC, no se publica)
+SOVNODE_ESTADO_COMPLETO.md

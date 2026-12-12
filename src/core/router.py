@@ -298,6 +298,15 @@ class IntentRouter:
         r"new|never\s+(?:before\s+)?\w+|unknown|undiscovered)\b",
         re.IGNORECASE,
     )
+    # 12-dic (SWE-bench): un reporte de fallo de CODIGO (en ingles: "create ... new ... relation/law") se etiquetaba
+    # FORMULA_DISCOVERY y el turno se iba al motor de formulas en vez de editar el repositorio. Si el texto trae evidencia
+    # clara de codigo (bloque ```, traceback, ruta de archivo con extension, def/class/import, >>>, llamadas con self.),
+    # NO es un pedido de descubrir una formula.
+    _FORMULA_CODE_EVIDENCE_RE: Pattern[str] = re.compile(
+        r"```|traceback \(most recent|\bfile \"[^\"]+\.py\"|(?:^|[\s`'\"(])[\w./-]+\.(?:py|js|ts|java|cpp|c|rs|go|rb|php|rst|cfg|toml)\b|"
+        r"^\s*(?:def|class|import|from \w+ import)\s|>>> |\bself\.\w+|\w+\(\w*[,)]|:py:\w+:|\.\. [\w:-]+::|`[^`\n]{2,60}`",
+        re.IGNORECASE | re.MULTILINE,
+    )
     _FORMULA_DISCOVERY_NOUN_RE: Pattern[str] = re.compile(
         r"\b(ecuaci[oó]n\w*|f[oó]rmula\w*|relaci[oó]n\w*|ley(?:es)?|"
         r"equations?|formulas?|formulae?|relations?|laws?)\b",
@@ -782,6 +791,7 @@ class IntentRouter:
             self._FORMULA_DISCOVERY_VERB_RE.search(_fd_text)
             and self._FORMULA_DISCOVERY_NOVELTY_RE.search(_fd_text)
             and self._FORMULA_DISCOVERY_NOUN_RE.search(_fd_text)
+            and not self._FORMULA_CODE_EVIDENCE_RE.search(_fd_text)
         ):
             tags.append(SignalTag.FORMULA_DISCOVERY)
             score += self.WEIGHT_FORMULA_DISCOVERY

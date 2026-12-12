@@ -2875,7 +2875,7 @@ def candidatos_edicion(root: str, maximo: int = 400) -> List[Tuple[str, float]]:
     return out
 
 
-def objetivo_edicion(user_input: str, candidatos: List[Tuple[str, float]], max_chars: int = 60000) -> Optional[str]:
+def objetivo_edicion(user_input: str, candidatos: List[Tuple[str, float]], max_chars: int = 60000, proyecto_grande: bool = False) -> Optional[str]:
     """Nombre del archivo unico a mejorar/redisenar (relativo), o None. candidatos = [(ruta_relativa, mtime)] de .html/.py del workspace."""
     t = normalizar(str(user_input or "").split("[ARCHIVO ADJUNTO", 1)[0].strip())
     if not t or not _EDIT_VERBO_RE.search(t):
@@ -2886,8 +2886,17 @@ def objetivo_edicion(user_input: str, candidatos: List[Tuple[str, float]], max_c
              if not r.lower().endswith(_AYUDAS_NOMBRES) and not os.path.basename(r).lower().startswith(("runtime_", "test_"))]
     if not cands:
         return None
-    base = {os.path.basename(r).lower(): r for r, _m in cands}
-    _nombrado = any(n.lower() in base for n in re.findall(r"\b([\w.-]+\.(?:html?|py))\b", t, re.I))
+    base, _repetidos = {}, set()
+    for r, _m in cands:
+        _b = os.path.basename(r).lower()
+        if _b in base:
+            _repetidos.add(_b)
+        base[_b] = r
+    # 12-dic (SWE-bench): con dos archivos del mismo nombre (admin/widgets.py y forms/widgets.py) se quedaba con el ultimo del
+    # diccionario y reescribia el equivocado. Manda la RUTA completa si aparece; un nombre repetido sin ruta no se adivina.
+    _tl0 = str(user_input or "").split("[ARCHIVO ADJUNTO", 1)[0].lower().replace("\\", "/")
+    _por_ruta = sorted([r for r, _m in cands if "/" in r and r.lower() in _tl0], key=len, reverse=True)
+    _nombrado = bool(_por_ruta) or any(n.lower() in base for n in re.findall(r"\b([\w.-]+\.(?:html?|py))\b", t, re.I))
     # pedido de CREAR algo nuevo: solo es edicion si nombra un archivo que YA EXISTE ("index.html style" no cuenta)
     if _EDIT_NUEVO_RE.search(t) and not _nombrado:
         return None
@@ -2896,7 +2905,14 @@ def objetivo_edicion(user_input: str, candidatos: List[Tuple[str, float]], max_c
     # arreglar errores va por el camino normal (revision y pruebas), salvo que nombre el archivo y traiga una lista concreta de cambios
     if _EDIT_BUG_RE.search(t) and not (_nombrado and len(t.split()) >= 15 and not re.search(r"\b(traceback|exception|syntaxerror|nameerror|typeerror)\b", t, re.I)):
         return None
+    if _por_ruta:
+        return _por_ruta[0]
+    # proyecto grande (cientos de archivos): sin la ruta completa no se adivina el archivo; va por el camino normal, que busca y lee
+    if proyecto_grande:
+        return None
     for nom in re.findall(r"\b([\w.-]+\.(?:html?|py))\b", t, re.I):
+        if nom.lower() in _repetidos:
+            return None
         if nom.lower() in base:
             return base[nom.lower()]
     pool = None

@@ -141,8 +141,9 @@ def alarms_for(row):
         if out - est_code - think > 500:
             al.append(f"{out - est_code - think} tokens facturados sin explicar (ni texto, ni herramienta, ni pensamiento)")
     tus = [b for b in (row.get("resp_blocks") or []) if b.get("type") == "tool_use"]
-    if len(tus) > 1 and not (all(b.get("name") in ("read_file", "list_dir") for b in tus) or all(b.get("name") == "edit_file" for b in tus)):
-        al.append(f"el modelo pidio {len(tus)} herramientas a la vez y alguna NO es de solo lectura; SovNode ejecuta solo la primera y las demas se pierden")
+    _lect = ("read_file", "list_dir", "git_grep", "grep", "search_code", "find_files")   # 12-dic: git_grep tambien solo lee
+    if len(tus) > 1 and not (all(b.get("name") in _lect for b in tus) or all(b.get("name") == "edit_file" for b in tus)):
+        al.append(f"el modelo pidio {len(tus)} herramientas a la vez mezclando lectura y otras; SovNode ejecuta primero las lecturas y avisa al modelo de las demas")
     for b in row.get("resp_blocks") or []:
         if b.get("type") == "tool_use" and (b.get("new_chars") or 0) > 6000:
             al.append(f"edicion con new_str de {b.get('new_chars')} caracteres (bloque grande)")

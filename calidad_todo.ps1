@@ -9,7 +9,7 @@ function Paso($titulo, $cmd) {
     "`n########## $titulo ##########" | Tee-Object -FilePath $salida -Append
     Invoke-Expression $cmd 2>&1 | Tee-Object -FilePath $salida -Append
 }
-Paso "1. Pruebas offline (cuestan 0)" "python test_aduana.py; python test_guardas.py; python test_proyecto.py; python test_flags.py"
+Paso "1. Pruebas offline (cuestan 0)" "python tests\test_aduana.py; python tests\test_guardas.py; python tests\test_proyecto.py; python tests\test_flags.py"
 Paso "2. Regresion completa contra la linea base (chat, archivos, memoria, seguridad, juegos, web)" "python regresion.py --todo"
 Paso "3. Proyectos grandes (3 escenarios, carril encendido)" "python regresion.py --solo proyecto_poker3d,proyecto_ajedrez,proyecto_rpg"
 Paso "4. 30 ejercicios tipo Aider por el camino completo de SovNode" "python poly_bench.py --n 30 --si"

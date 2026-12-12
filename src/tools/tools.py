@@ -756,6 +756,32 @@ def retry_on_failure(retries: int = 3, delay: float = 0.5):
     return decorator
 
 
+def _fragmento_real(texto: str, buscado: str, radio: int = 10, tope: int = 2500) -> str:
+    """12-dic (SWE-bench): cuando una edicion falla (texto identico o que no existe), devuelve las lineas REALES del archivo
+    alrededor de donde deberia estar, numeradas, para que el modelo corrija con el texto exacto sin otra pasada de lectura."""
+    import difflib as _dl
+    lineas = texto.splitlines()
+    if not lineas:
+        return ""
+    clave = next((l.strip() for l in str(buscado or "").splitlines() if l.strip()), "")
+    idx = None
+    if clave:
+        for i, l in enumerate(lineas):
+            if clave in l:
+                idx = i
+                break
+        if idx is None:
+            cerca = _dl.get_close_matches(clave, [l.strip() for l in lineas], n=1, cutoff=0.5)
+            if cerca:
+                idx = next(i for i, l in enumerate(lineas) if l.strip() == cerca[0])
+    if idx is None:
+        return ""
+    a, b = max(0, idx - radio), min(len(lineas), idx + radio + 1)
+    out = "\n".join("%5d| %s" % (i + 1, lineas[i]) for i in range(a, b))
+    return ("\nTEXTO REAL del archivo cerca de ahi (lineas %d-%d; copia de aqui el old_str EXACTO, sin el numero ni la barra):\n%s"
+            % (a + 1, b, out[:tope]))
+
+
 class ToolSandbox:
     def __init__(self, allowed_directory: str | None = None) -> None:
         self.root_dir = (
@@ -846,6 +872,20 @@ class ToolSandbox:
         normalized = str(target_path).replace("\\", "/")
         _drive, normalized = os.path.splitdrive(normalized)
         normalized = normalized.lstrip("/")
+        # 12-dic (SWE-bench): el modelo copiaba la URL de GitHub del reporte como ruta
+        # ("django/django/blob/master/django/forms/widgets.py#L454"). Si esa ruta no existe y tiene la forma
+        # <dueno>/<repo>/blob|tree|raw/<rama>/<resto>, se usa <resto> cuando ESE archivo si existe en el workspace.
+        try:
+            _gh = re.sub(r"^(?:https?:/+)?(?:www\.)?(?:github\.com|raw\.githubusercontent\.com)/", "", normalized)
+            _gh = re.sub(r"[#?].*$", "", _gh)
+            if not (self.root_dir / normalized).exists():
+                _m = re.match(r"^[\w.-]+/[\w.-]+/(?:blob|tree|raw)/[^/]+/(.+)$", _gh) or re.match(r"^[\w.-]+/[\w.-]+/(?:blob|tree|raw)/(.+)$", _gh)
+                if _m and (self.root_dir / _m.group(1)).exists():
+                    normalized = _m.group(1)
+                elif _gh != normalized and (self.root_dir / _gh).exists():
+                    normalized = _gh
+        except Exception:
+            pass
         resolved = (self.root_dir / normalized).resolve()
         resolved_cmp = os.path.normcase(str(resolved))
         root_cmp = os.path.normcase(str(self.root_dir))
@@ -1346,6 +1386,12 @@ class ToolSandbox:
         """
         try:
             target = self.validate_path(path, for_write=True)
+            if target.is_dir():   # 12-dic (SWE-bench): edit_file('.') daba "Permission denied" y el modelo creia que no tenia permisos
+                return (
+                    f"[SANDBOX WRITE ERROR]: '{path}' es una CARPETA, no un archivo -- edit_file solo edita archivos. "
+                    "No hay ningun problema de permisos. Para encontrar el archivo usa git_grep (buscar texto) o list_dir, "
+                    "despues read_file para leerlo y recien entonces edit_file con el texto exacto."
+                )
             if not target.exists():
                 return (
                     f"[SANDBOX WRITE ERROR]: No se pudo editar '{path}' -- el "
@@ -1388,6 +1434,15 @@ class ToolSandbox:
                         "edición necesita un objeto con 'old_str' (el fragmento "
                         "EXACTO a reemplazar) y 'new_str'. No se modificó nada."
                     )
+                if item_old == item_new:
+                    return (
+                        f"[SANDBOX WRITE ERROR]: 'old_str' y 'new_str' son IDENTICOS en "
+                        f"'{target.name}' -- esa edicion no cambia nada. No se modifico "
+                        "nada. No uses edit_file para explorar: primero lee el archivo "
+                        "con read_file (o busca con git_grep), y recien despues edita "
+                        "con el texto exacto que vas a CAMBIAR."
+                        + _fragmento_real(working, item_old)
+                    )
                 occurrences = working.count(item_old)
                 if occurrences == 0:
                     prefix = f"'old_str' de 'edits[{idx}]'" if edits else "'old_str'"
@@ -1398,6 +1453,7 @@ class ToolSandbox:
                         "distintos, o ya lo cambió una edición anterior de este "
                         "mismo llamado?). No se modificó nada; releé el archivo "
                         "con read_file si no estás seguro del contenido actual."
+                        + _fragmento_real(working, item_old)
                     )
                 if occurrences > 1:
                     prefix = f"'old_str' de 'edits[{idx}]'" if edits else "'old_str'"
@@ -1410,6 +1466,11 @@ class ToolSandbox:
                 working = working.replace(item_old, item_new, 1)
 
             new_content = working
+            if new_content == current:
+                return (
+                    f"[SANDBOX WRITE ERROR]: la edicion no cambio nada en '{target.name}' "
+                    "(el resultado es igual al archivo actual). No se modifico nada."
+                )
             if target.suffix.lower() == ".py":
                 try:
                     ast.parse(new_content, filename=target.name)
@@ -1427,7 +1488,15 @@ class ToolSandbox:
                           if m[0] not in {x for x, _l in _nombres_no_definidos(current, target.name)}]
                 if _malos:
                     return _aviso_nombres(target.name, _malos, "aplico el cambio en")
-            target.write_text(new_content, encoding="utf-8")
+            # Conservar los finales de linea del archivo: en Windows write_text() cambiaba todo a CRLF
+            # y el archivo entero aparecia modificado.
+            try:
+                _crudo = target.read_bytes()
+                _eol = "\r\n" if b"\r\n" in _crudo else "\n"
+            except Exception:
+                _eol = "\n"
+            with open(target, "w", encoding="utf-8", newline="") as _fh:
+                _fh.write(new_content.replace("\r\n", "\n").replace("\n", _eol))
             n = len(edit_list)
             self._anotar_libreta(target, "editado")
             detail = f" ({n} ediciones aplicadas)" if n > 1 else ""
